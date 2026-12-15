@@ -1,0 +1,40 @@
+# 学習コーパスの組み立ての設定 (2026-11-21)。scripts/corpus/build_training_corpus.py が読む。
+# 想定: 全体 2 億トークン。主 = 社内規定に相当するダミーの文書を約 100 倍に拡張、リプレイ = 10%、隣接 = 残り。
+name: mix-200m-v0
+total_tokens: 200000000
+seed: 42
+min_chars: 60
+tokenizer:
+  # tokenizers が入った環境 (cpt-pipeline-augment:dev) ではこのファイルで正確に数える。無ければ「字数 × ratio」で見積もる
+  file: ../../shared/models/hub/models--google--gemma-4-12B-it/snapshots/12ace6d648d72bd41519e140f1185f34d38c7e3d/tokenizer.json   # リポジトリの直下から実行する前提の相対パス
+  ratio: 0.57            # Gemma 4 12B のトークナイザで本コーパスを実測した比 (2026-11-21)
+pack:
+  enabled: true
+  max_seq_len: 2048
+  separator: "\n\n"
+# 評価用に取り置く文書 (1 行 1 文書名)。その原文と、そこから作った拡張は学習データに入れない
+exclude_docs_files: [data/dummy_main_v3/holdout_docs.txt]   # ダミー文書 341 本のうち 17 本 (分類ごとに約 5%、乱数の種 42)
+
+layers:
+  main:
+    role: 主 (知識を入れる対象)
+    budget: {multiplier_of_original: 100, assume_original_tokens: 750000}   # 原文の 100 倍 (原文を含む)。原文ができるまでは想定の 75 万トークンで計画する
+    original:
+      - {path: data/dummy_main_v3/corpus_md_fig.jsonl}  # ダミー文書 341 本を見出しで分けたチャンクに、図 132 枚を読み取った文章を差し込んだもの (2026-11-22)
+    augmented:
+      - {path: data/dummy_main_v3/aug/spa_qwen36.jsonl, kind: spa}   # Qwen3.6 で作った SPA の拡張 (scripts/augment/run_spa_passes.sh)
+      - {path: data/dummy_main_v3/aug/sog.jsonl, kind: sog}
+    kind_share: {spa: 0.9, sog: 0.1}            # 拡張の中での種類ごとの割合
+  replay:
+    role: リプレイ (一般のデータ)
+    budget: {share: 0.10}
+    original:
+      - {path: data/replay/nemotron/*.jsonl}
+  adjacent:
+    role: 隣接 (分野の文書)
+    budget: {remainder: true}                   # 残り全部
+    original:
+      # 業務に使うコーパスは自社と公開だけで組む (data/rights/RIGHTS.md)
+      - {path: data/output/domain_cpt_corpus/corpus_v5_clean.jsonl, where: {rights: [public, own]}}
+    augmented:
+      - {path: data/output/domain_cpt_corpus/adjacent_spa.jsonl, kind: spa}

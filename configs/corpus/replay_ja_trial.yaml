@@ -1,0 +1,10 @@
+# リプレイの読み出しの試し (2026-11-21)。同意なしで読める日本語の Web 文章のコーパスから 20 万トークンだけ読む。
+name: replay-ja-trial
+out_dir: data/replay/_trial_ja
+total_tokens: 200000
+seed: 42
+tokenizer:
+  file: ../../shared/models/hub/models--google--gemma-4-12B-it/snapshots/12ace6d648d72bd41519e140f1185f34d38c7e3d/tokenizer.json   # リポジトリの直下から実行する前提の相対パス
+  ratio: 0.57
+sources:
+  - {name: ja_web_edu, dataset: hotchpotch/fineweb-2-edu-japanese, config: sample_10BT, split: train, share: 1.0, text_field: text, shuffle_buffer: 2000, min_chars: 200, max_chars: 8000, rights: odc-by}

@@ -1,0 +1,20 @@
+# リプレイ用のデータの読み出しの設定 (2026-11-21)。scripts/corpus/fetch_replay.py が読む。
+# NVIDIA の事前学習用データ 4 つから、合計 2,000 万トークンを必要な量だけ読み出す。
+# config と項目名は、同意なしで読める見本版 (nvidia/Nemotron-Pretraining-Dataset-sample) と各リポジトリの公開メタ情報で確認した (2026-11-21)。
+#   項目は全区分とも text。翻訳の区分には language 欄があり 15 言語 (ja は見本 6,000 件中 386 件 = 約 6%、字数の中央 約 1,060)。
+#   SFT の区分の text は「<extra_id_1>User / <extra_id_1>Assistant」の印つきで、中身は英語。印の置き換えは未実装。
+# 利用条件への同意が要る。承認の方式は CC-Math だけ自動、ほかの 3 つは NVIDIA 側の手動の承認 (11/21 時点で承認待ち)。
+name: replay-nemotron-v0
+out_dir: data/replay/nemotron
+total_tokens: 20000000
+seed: 42
+tokenizer:
+  file: ../../shared/models/hub/models--google--gemma-4-12B-it/snapshots/12ace6d648d72bd41519e140f1185f34d38c7e3d/tokenizer.json   # リポジトリの直下から実行する前提の相対パス
+  ratio: 0.57
+sources:
+  - {name: cc_ja_qa,   dataset: nvidia/Nemotron-CC-v2,               config: Translated-Diverse-QA, where: {language: ja}, share: 0.40, text_field: text, shuffle_buffer: 10000}
+  - {name: cc_text,    dataset: nvidia/Nemotron-CC-v2,               config: High-Quality,          share: 0.25, text_field: text, shuffle_buffer: 10000}
+  - {name: cc_qa,      dataset: nvidia/Nemotron-CC-v2,               config: Diverse-QA,            share: 0.10, text_field: text, shuffle_buffer: 10000}
+  - {name: sft,        dataset: nvidia/Nemotron-Pretraining-SFT-v1,  config: Nemotron-SFT-General,  share: 0.20, text_field: text, shuffle_buffer: 10000}
+  - {name: math,       dataset: nvidia/Nemotron-CC-Math-v1,          config: 4plus,                 share: 0.03, text_field: text, shuffle_buffer: 10000}
+  - {name: code,       dataset: nvidia/Nemotron-Pretraining-Code-v1, config: Synthetic-Code,        share: 0.02, text_field: text, shuffle_buffer: 10000}
