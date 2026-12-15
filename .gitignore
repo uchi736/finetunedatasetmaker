@@ -16,10 +16,15 @@ myenv/
 # 抽出画像
 extracted_images/
 
-# データファイル
-data/input/*.pdf
-data/output/*.jsonl
-data/dict/*.json
+# データファイル (入力の文書・中間生成物・出力はすべてリポジトリの外の扱い。文書のデータは公開しない)
+/data/
+
+# 旧版の控え
+scripts/_v1_*/
+
+# 個人の環境の設定
+.mcp.json
+.claude/scheduled_tasks.lock
 
 # IDE
 .vscode/
