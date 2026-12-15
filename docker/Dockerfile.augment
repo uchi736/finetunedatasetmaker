@@ -1,0 +1,17 @@
+# CPT データの拡張(辞書・ナレッジグラフ・SPA)と用語辞書づくり(build_term_dict.py)を動かすコンテナ(2026-11-08)。
+# GPU は使わない(LLM は vLLM へ HTTP)。用語抽出の部品 advancedrag_llm の最小依存(requirements-core.txt)も入れる。
+#   docker build -f docker/Dockerfile.augment --build-context rag=../../rag/advancedrag_llm -t cpt-pipeline-augment:dev docker/
+#   (build はリポジトリの直下で実行する。rag はリポジトリの 2 つ上の rag/advancedrag_llm)
+#   実行: --network host、リポジトリの 2 つ上の置き場 (AI_STACK) を同じパスでマウント(RAG_ROOT と .env の読み込みのため)
+FROM python:3.11-slim
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev && rm -rf /var/lib/apt/lists/*
+# torch は CPU 版(datasetmaker が読み込むだけで、拡張では計算に使わない)
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+COPY --from=rag requirements-core.txt /tmp/rag-requirements-core.txt
+# sudachipy 0.6.8 には arm64 の配布物が無く Rust でのビルドが要る → arm64 の配布物がある最初の版 0.6.11 に上げる(2026-11-09)
+RUN sed -i "s/^sudachipy==0.6.8/sudachipy==0.6.11/" /tmp/rag-requirements-core.txt && pip install --no-cache-dir -r /tmp/rag-requirements-core.txt
+RUN pip install --no-cache-dir "PyMuPDF>=1.24.0" "pymupdf4llm>=0.0.10" "python-dotenv>=1.0.0" "tqdm>=4.66.0" "pandas>=2.0.0" \
+    "datasketch>=1.6.0" "transformers>=4.36.0,<5" "nltk>=3.8.0" "Pillow>=10.0.0" "pydantic-ai>=0.0.14" "openai>=1.0.0" \
+    "datasets>=2.14.0" "networkx>=3.0" "langchain-openai>=0.1.0" "langchain-text-splitters>=0.0.1"
+WORKDIR /work
+ENV PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false

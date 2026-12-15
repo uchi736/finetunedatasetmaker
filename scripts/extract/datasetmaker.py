@@ -29,10 +29,9 @@ from langchain_core.documents import Document
 from tqdm import tqdm
 import pandas as pd
 from datasketch import MinHash, MinHashLSH
-from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch
 import nltk
-from nltk.tokenize import sent_tokenize
 
 # テキストクリーニング
 try:
@@ -45,7 +44,8 @@ except ImportError:
     TextCleaner = None
 
 # プロンプト定義
-from prompts import get_user_prompt, get_specialized_qa_prompt, SPECIALIZED_QA_TYPES
+from prompts import get_user_prompt, get_system_prompt, get_specialized_qa_prompt, SPECIALIZED_QA_TYPES
+from llm_factory import create_openai_client, get_model_name, create_vision_client, get_vision_model_name
 
 # NLTKのpunktデータセットをダウンロード（初回のみ）
 try:
@@ -77,6 +77,22 @@ try:
 except ImportError:
     AZURE_DI_AVAILABLE = False
     print("Warning: azure-ai-documentintelligence not found. Azure DI features will be disabled.")
+
+# Preprocessing Optimizer のインポート（ページタイプ判定付きPyMuPDF前処理）
+# 外部リポジトリを PREPROCESSING_OPTIMIZER_PATH 環境変数または既定パスで解決する
+OPTIMIZER_AVAILABLE = False
+try:
+    from core.practical_optimizer import PracticalDocumentProcessor, PracticalConfig
+    OPTIMIZER_AVAILABLE = True
+except ImportError:
+    _optimizer_root = os.getenv("PREPROCESSING_OPTIMIZER_PATH", r"C:\work\RAG\preprocessing_optimizer")
+    if Path(_optimizer_root).is_dir():
+        sys.path.insert(0, _optimizer_root)
+        try:
+            from core.practical_optimizer import PracticalDocumentProcessor, PracticalConfig
+            OPTIMIZER_AVAILABLE = True
+        except ImportError:
+            pass
 
 # ロギング設定
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -202,6 +218,7 @@ class AdvancedPDFProcessor:
         clean_level: str = "basic",  # off, basic, aggressive
         extract_figures: bool = False,  # Azure DI使用時に図をVision APIでテキスト化
         convert_tables: bool = False,   # HTML形式の表をLLMでテキスト化
+        use_optimizer: bool = False,    # preprocessing_optimizerでページタイプ判定付き抽出
     ):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
@@ -211,6 +228,13 @@ class AdvancedPDFProcessor:
         self.clean_level = clean_level
         self.extract_figures = extract_figures
         self.convert_tables = convert_tables
+        self.use_optimizer = use_optimizer and OPTIMIZER_AVAILABLE
+        if use_optimizer and not OPTIMIZER_AVAILABLE:
+            logger.warning(
+                "use_optimizer=True が指定されましたが preprocessing_optimizer が見つかりません。"
+                "PREPROCESSING_OPTIMIZER_PATH を設定するか、C:\\work\\RAG\\preprocessing_optimizer に配置してください。"
+                " 通常のpymupdf4llm抽出にフォールバックします。"
+            )
 
         self.layout_analyzer = LayoutAnalyzer()
         self._setup_vision_model()
@@ -246,13 +270,13 @@ class AdvancedPDFProcessor:
         if not endpoint:
             raise RuntimeError(
                 "AZURE_DI_ENDPOINT が設定されていません。\n"
-                "→ config/.env に AZURE_DI_ENDPOINT=https://xxx.cognitiveservices.azure.com/ を追加"
+                "→ .env に AZURE_DI_ENDPOINT=https://xxx.cognitiveservices.azure.com/ を追加"
             )
 
         if not api_key:
             raise RuntimeError(
                 "AZURE_DI_API_KEY が設定されていません。\n"
-                "→ config/.env に AZURE_DI_API_KEY=xxx を追加"
+                "→ .env に AZURE_DI_API_KEY=xxx を追加"
             )
 
         try:
@@ -265,21 +289,14 @@ class AdvancedPDFProcessor:
             raise RuntimeError(f"Azure DI クライアント初期化失敗: {e}")
 
     def _setup_vision_model(self):
-        """Azure OpenAI Vision APIの設定"""
+        """Vision API の設定（LLM_PROVIDER=vllm なら vLLM Vision、既定は Azure OpenAI）"""
         self.vision_client = None
-        endpoint = os.getenv('AZURE_OPENAI_ENDPOINT')
-        api_key = os.getenv('AZURE_OPENAI_API_KEY')
-
-        if endpoint and api_key and AzureOpenAI:
-            try:
-                self.vision_client = AzureOpenAI(
-                    azure_endpoint=endpoint,
-                    api_key=api_key,
-                    api_version="2024-02-15-preview"
-                )
-                logger.info("Azure OpenAI Vision model initialized successfully.")
-            except Exception as e:
-                logger.error(f"Failed to initialize Azure OpenAI model: {e}")
+        try:
+            self.vision_client = create_vision_client(async_mode=False)
+            if self.vision_client:
+                logger.info(f"Vision model initialized ({os.getenv('LLM_PROVIDER', 'azure')}).")
+        except Exception as e:
+            logger.error(f"Failed to initialize vision model: {e}")
     
     def process_pdf(self, pdf_path: str) -> List[ChunkData]:
         """PDFを処理してチャンクデータを生成"""
@@ -287,9 +304,11 @@ class AdvancedPDFProcessor:
         logger.info(f"Processing PDF: {pdf_path}")
 
         try:
-            # 1. Markdown抽出（Azure DI または pymupdf）
+            # 1. Markdown抽出（Azure DI / preprocessing_optimizer / pymupdf基本）
             if self.use_azure_di and self.di_client:
                 markdown_text = self._extract_with_azure_di(pdf_path)
+            elif self.use_optimizer:
+                markdown_text = self._extract_with_optimizer(pdf_path)
             else:
                 markdown_text = self._extract_structured_markdown(pdf_path)
 
@@ -499,7 +518,7 @@ class AdvancedPDFProcessor:
 簡潔かつ正確に説明してください。"""
 
             response = self.vision_client.chat.completions.create(
-                model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini"),
+                model=get_vision_model_name(),
                 messages=[
                     {
                         "role": "user",
@@ -517,11 +536,13 @@ class AdvancedPDFProcessor:
                 max_tokens=1000
             )
 
-            return response.choices[0].message.content
+            if response.choices:
+                return response.choices[0].message.content
+            return "（図の分析結果が空でした）"
 
         except Exception as e:
             logger.error(f"Vision API error: {e}")
-            return f"（図の分析に失敗しました）"
+            return "（図の分析に失敗しました）"
 
     def _convert_html_tables_to_text(self, markdown_text: str) -> str:
         """HTML形式のテーブルをLLMで自然なテキストに変換"""
@@ -566,49 +587,211 @@ HTML表:
 説明文:"""
 
         response = self.vision_client.chat.completions.create(
-            model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini"),
+            model=get_vision_model_name(),
             messages=[{"role": "user", "content": prompt}],
             max_tokens=1500
         )
 
-        return response.choices[0].message.content
+        if response.choices:
+            return response.choices[0].message.content
+        return ""
+
+    def _layout_page_with_paddlex_v3(self, pdf_path: Path, page_num: int, scale: float = 1.0) -> str:
+        """PaddleX PP-StructureV3 (/layout-parsing) でPDFページをMarkdown化
+
+        PADDLEX_LAYOUT_ENDPOINT 環境変数で指定された PP-StructureV3 サーバへ
+        ページ画像をPOSTし、layout+OCR+表+式が構造化された Markdown を取得する。
+        見出し階層・表HTML・式LaTeXが含まれるため、regex推測が不要になる。
+
+        注意: scale>1.0 (DPI>72) は ARM64 CPU 版 PaddlePaddle で SEGV する報告あり。
+        既定は scale=1.0 (DPI≒72)。
+        """
+        endpoint = os.getenv("PADDLEX_LAYOUT_ENDPOINT")
+        if not endpoint:
+            return ""
+        timeout = int(os.getenv("PADDLEX_TIMEOUT", "300"))
+        try:
+            import requests
+            with fitz.open(pdf_path) as doc:
+                page = doc[page_num - 1]
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+                img_bytes = pix.tobytes("png")
+            b64 = base64.b64encode(img_bytes).decode()
+            resp = requests.post(
+                f"{endpoint.rstrip('/')}/layout-parsing",
+                json={"file": b64, "fileType": 1},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            results = payload.get("result", {}).get("layoutParsingResults", [])
+            if not results:
+                return ""
+            md = results[0].get("markdown", {})
+            return md.get("text", "") or ""
+        except Exception as e:
+            logger.warning(f"PaddleX layout-parsing 失敗 (page {page_num}): {e}")
+            return ""
+
+    def _ocr_page_with_paddlex(self, pdf_path: Path, page_num: int, dpi: int = 200) -> str:
+        """PaddleX リモートOCR (PP-OCRv5) でPDFページをテキスト抽出
+
+        PADDLEX_ENDPOINT 環境変数で指定されたエンドポイントにPOST。
+        未設定または失敗時は空文字を返す。
+        """
+        endpoint = os.getenv("PADDLEX_ENDPOINT")
+        if not endpoint:
+            return ""
+        timeout = int(os.getenv("PADDLEX_TIMEOUT", "180"))
+        try:
+            import requests
+            with fitz.open(pdf_path) as doc:
+                page = doc[page_num - 1]
+                mat = fitz.Matrix(dpi / 72, dpi / 72)
+                pix = page.get_pixmap(matrix=mat)
+                img_bytes = pix.tobytes("png")
+            b64 = base64.b64encode(img_bytes).decode()
+            resp = requests.post(
+                f"{endpoint.rstrip('/')}/ocr",
+                json={"file": b64, "fileType": 1},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            ocr_results = payload.get("result", {}).get("ocrResults", [])
+            lines = []
+            for r in ocr_results:
+                pruned = r.get("prunedResult", {})
+                texts = pruned.get("rec_texts", [])
+                scores = pruned.get("rec_scores", [])
+                for t, s in zip(texts, scores):
+                    if t and s > 0.5:
+                        lines.append(t)
+            return "\n".join(lines)
+        except Exception as e:
+            logger.warning(f"PaddleX OCR 失敗 (page {page_num}): {e}")
+            return ""
+
+    def _extract_with_optimizer(self, pdf_path: Path) -> str:
+        """preprocessing_optimizerでページタイプ判定付きMarkdown抽出
+
+        - テキスト/構造化ページ: pymupdf4llm の Markdown テキスト
+        - 表ページ: pandas 経由の Markdown テーブル
+        - 画像ページ: PP-StructureV3 (PADDLEX_LAYOUT_ENDPOINT) 優先、
+          無ければ PP-OCRv5 (PADDLEX_ENDPOINT)、いずれも無ければ画像パス埋め込み
+          (ThreadPoolExecutor で並列実行)
+        """
+        try:
+            config = PracticalConfig()
+            processor = PracticalDocumentProcessor(config)
+            results = processor.process_pdf_parallel(str(pdf_path), output_dir=None)
+
+            layout_endpoint = os.getenv("PADDLEX_LAYOUT_ENDPOINT")
+            ocr_endpoint = os.getenv("PADDLEX_ENDPOINT")
+            ocr_available = bool(layout_endpoint or ocr_endpoint)
+            max_workers = int(os.getenv("PADDLEX_CONCURRENCY", "8"))
+            ocr_fn = self._layout_page_with_paddlex_v3 if layout_endpoint else self._ocr_page_with_paddlex
+
+            # OCR対象ページを先に特定して並列実行
+            ocr_targets = []
+            for page_info in results.get("processed_pages", []):
+                if page_info.get("skip"):
+                    continue
+                page_text = page_info.get("text") or ""
+                method = page_info.get("processing_method", "")
+                if ocr_available and (method == "image_analysis" or (not page_text.strip() and method)):
+                    ocr_targets.append(page_info.get("page_number"))
+
+            ocr_cache: Dict[int, str] = {}
+            if ocr_targets:
+                with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    futures = {ex.submit(ocr_fn, pdf_path, pn): pn for pn in ocr_targets}
+                    for fut in as_completed(futures):
+                        pn = futures[fut]
+                        try:
+                            ocr_cache[pn] = fut.result()
+                        except Exception as e:
+                            logger.warning(f"PaddleX OCR 並列実行失敗 (page {pn}): {e}")
+                            ocr_cache[pn] = ""
+
+            page_parts = []
+            for page_info in results.get("processed_pages", []):
+                page_num = page_info.get("page_number")
+                if page_info.get("skip"):
+                    continue
+                page_parts.append(f"\n<!-- Page {page_num} -->\n")
+
+                page_text = page_info.get("text") or ""
+                if page_num in ocr_cache:
+                    ocr_text = ocr_cache[page_num]
+                    if ocr_text:
+                        page_parts.append(ocr_text)
+                    elif page_text:
+                        page_parts.append(page_text)
+                elif page_text:
+                    page_parts.append(page_text)
+
+                for sd in page_info.get("structured_data", []) or []:
+                    if sd.get("type") == "table" and sd.get("data"):
+                        try:
+                            df = pd.DataFrame(sd["data"])
+                            page_parts.append("\n" + df.to_markdown(index=False) + "\n")
+                        except Exception as e:
+                            logger.warning(f"表の Markdown 変換失敗 (page {page_num}): {e}")
+
+                if page_info.get("image_path"):
+                    page_parts.append(f"\n![page {page_num}]({page_info['image_path']})\n")
+
+            md_text = "\n\n".join(p for p in page_parts if p)
+            md_text = self._normalize_headings(md_text)
+
+            summary = results.get("summary", {})
+            logger.info(
+                f"optimizer: text={summary.get('text_pages', 0)} "
+                f"image={summary.get('image_pages', 0)} "
+                f"hybrid={summary.get('hybrid_pages', 0)} "
+                f"skip={summary.get('skipped_pages', 0)} "
+                f"paddlex_ocr={sum(1 for v in ocr_cache.values() if v)}/{len(ocr_targets)}"
+            )
+            return md_text
+
+        except Exception as e:
+            logger.error(f"preprocessing_optimizer 抽出失敗: {e}。pymupdf基本抽出にフォールバック")
+            return self._extract_structured_markdown(pdf_path)
 
     def _extract_structured_markdown(self, pdf_path: Path) -> str:
         """構造化されたMarkdownを抽出"""
         try:
-            doc = fitz.open(pdf_path)
-            
-            # pymupdf4llmの高度な設定でMarkdown抽出
-            md_text_list = pymupdf4llm.to_markdown(
-                doc,
-                page_chunks=True,
-                write_images=self.extract_images,
-                image_path="./extracted_images",
-                image_format="png",
-                dpi=150,
-                margins=(0, 0, 0, 0)
-            )
-            
-            # リストの各要素が辞書か文字列かを確認し、適切にテキストを抽出
-            processed_texts = []
-            for item in md_text_list:
-                if isinstance(item, dict) and 'text' in item:
-                    processed_texts.append(item['text'])
-                elif isinstance(item, str):
-                    processed_texts.append(item)
-            md_text = "\n\n".join(processed_texts)
-            
-            # レイアウト解析による追加処理
-            if self.extract_tables:
-                md_text = self._enhance_with_table_extraction(doc, md_text)
-            
-            doc.close()
-            
+            with fitz.open(pdf_path) as doc:
+                # pymupdf4llmの高度な設定でMarkdown抽出
+                md_text_list = pymupdf4llm.to_markdown(
+                    doc,
+                    page_chunks=True,
+                    write_images=self.extract_images,
+                    image_path="./extracted_images",
+                    image_format="png",
+                    dpi=150,
+                    margins=(0, 0, 0, 0)
+                )
+
+                # リストの各要素が辞書か文字列かを確認し、適切にテキストを抽出
+                processed_texts = []
+                for item in md_text_list:
+                    if isinstance(item, dict) and 'text' in item:
+                        processed_texts.append(item['text'])
+                    elif isinstance(item, str):
+                        processed_texts.append(item)
+                md_text = "\n\n".join(processed_texts)
+
+                # レイアウト解析による追加処理
+                if self.extract_tables:
+                    md_text = self._enhance_with_table_extraction(doc, md_text)
+
             # 階層構造の正規化
             md_text = self._normalize_headings(md_text)
-            
+
             return md_text
-            
+
         except Exception as e:
             logger.error(f"Error extracting markdown: {e}")
             # フォールバック: 基本的なテキスト抽出
@@ -646,19 +829,25 @@ HTML表:
         return markdown_text
     
     def _normalize_headings(self, text: str) -> str:
-        """見出しレベルの正規化"""
-        # 大見出しパターン
+        """見出しレベルの正規化
+
+        注意: "3.6" や "1.0(W)×..." のような小数値を誤って見出し化しないため、
+        数字の後には少なくとも 1 つの非数字・非ドット文字が続くことを要求する。
+        """
+        # 大見出しパターン (e.g. "第1章 はじめに", "1. 概要")
         major_patterns = [
             (r'^(第\d+[章])\s*(.+)$', r'## \1 \2'),
-            (r'^(\d+\.)\s*(.+)$', r'## \1 \2'),
+            # 「1. 概要」など: 数字+ドットの後に空白+非数字・非ドット文字を要求
+            (r'^(\d+)\.[\s ]+([^\d\.\s].*)$', r'## \1. \2'),
             (r'^■\s*(.+)$', r'## \1'),
             (r'^【(.+)】$', r'## \1'),
         ]
-        
-        # 中見出しパターン
+
+        # 中見出しパターン (e.g. "第1節", "1.1 詳細")
         minor_patterns = [
             (r'^(第\d+[節])\s*(.+)$', r'### \1 \2'),
-            (r'^(\d+\.\d+)\s*(.+)$', r'### \1 \2'),
+            # 「1.1 詳細」など: 数字.数字 の後に空白+非数字・非ドット文字を要求
+            (r'^(\d+\.\d+)[\s ]+([^\d\.\s].*)$', r'### \1 \2'),
             (r'^●\s*(.+)$', r'### \1'),
             (r'^▼\s*(.+)$', r'### \1'),
         ]
@@ -786,7 +975,7 @@ HTML表:
             prompt = get_user_prompt("image_description")
 
             response = self.vision_client.chat.completions.create(
-                model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini"),
+                model=get_vision_model_name(),
                 messages=[
                     {
                         "role": "user",
@@ -798,6 +987,8 @@ HTML表:
                 ],
                 max_tokens=1000
             )
+            if not response.choices:
+                return "画像の説明の生成に失敗しました。"
             result_text = response.choices[0].message.content.strip()
 
             # テキストのみの場合は、そのまま返す
@@ -821,6 +1012,9 @@ HTML表:
 
     def _clean_markdown(self, text: str) -> str:
         """不要なMarkdownの構文をクリーンアップ"""
+        # 0. ページマーカー(<!-- Page N -->)を除去（学習データに不要）
+        text = re.sub(r'<!--\s*Page\s*\d+\s*-->\s*', '', text)
+
         # 1. コードブロック(```...```)を解除
         text = re.sub(r'```(.*?)```', r'\1', text, flags=re.DOTALL)
         
@@ -952,58 +1146,60 @@ HTML表:
     def _fallback_text_extraction(self, pdf_path: Path) -> str:
         """フォールバック用の基本的なテキスト抽出"""
         text_parts = []
-        
+
         try:
-            doc = fitz.open(pdf_path)
-            
-            for page_num, page in enumerate(doc):
-                text = page.get_text("text", sort=True)
-                if text.strip():
-                    text_parts.append(f"<!-- Page {page_num+1} -->\n{text}")
-            
-            doc.close()
+            with fitz.open(pdf_path) as doc:
+                for page_num, page in enumerate(doc):
+                    text = page.get_text("text", sort=True)
+                    if text.strip():
+                        text_parts.append(f"<!-- Page {page_num+1} -->\n{text}")
+
             return '\n\n'.join(text_parts)
-            
+
         except Exception as e:
             logger.error(f"Fallback extraction failed: {e}")
             return ""
 
 # --- データ拡張クラス ---
 class DataAugmenter:
-    """データ拡張機能を提供するクラス（Azure OpenAI使用）"""
+    """データ拡張機能を提供するクラス（Azure OpenAI / vLLM 対応）"""
     def __init__(self):
         self.client = None
         self.async_client = None
-        endpoint = os.getenv('AZURE_OPENAI_ENDPOINT')
-        api_key = os.getenv('AZURE_OPENAI_API_KEY')
+        try:
+            self.client = create_openai_client(async_mode=False)
+            self.async_client = create_openai_client(async_mode=True)
+            if self.client:
+                logger.info("DataAugmenter: LLM client initialized.")
+        except Exception as e:
+            logger.error(f"Failed to initialize LLM client for DataAugmenter: {e}")
 
-        if endpoint and api_key and AzureOpenAI:
-            try:
-                self.client = AzureOpenAI(
-                    azure_endpoint=endpoint,
-                    api_key=api_key,
-                    api_version="2024-02-15-preview"
-                )
-                import httpx
-                self.async_client = AsyncAzureOpenAI(
-                    azure_endpoint=endpoint,
-                    api_key=api_key,
-                    api_version="2024-02-15-preview",
-                    timeout=httpx.Timeout(60.0, connect=10.0)
-                )
-                logger.info("DataAugmenter: Azure OpenAI model initialized.")
-            except Exception as e:
-                logger.error(f"Failed to initialize Azure OpenAI for DataAugmenter: {e}")
+    def _call_llm(self, prompt: str, system_prompt: str = None, json_mode: bool = False) -> str:
+        """LLM呼び出しの共通処理
 
-    def _call_llm(self, prompt: str) -> str:
-        """LLM呼び出しの共通処理"""
+        Args:
+            prompt: ユーザープロンプト
+            system_prompt: システムプロンプト（Noneの場合は"augmentation"を使用）
+            json_mode: Trueの場合、JSON出力を強制する
+        """
         if not self.client:
             return ""
-        response = self.client.chat.completions.create(
-            model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini"),
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=2000
-        )
+        if system_prompt is None:
+            system_prompt = get_system_prompt("augmentation")
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        kwargs = {
+            "model": get_model_name(),
+            "messages": messages,
+            "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "1024")),
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        response = self.client.chat.completions.create(**kwargs)
+        if not response.choices:
+            return ""
         return response.choices[0].message.content.strip()
 
     def generate_paraphrase(self, text: str) -> str:
@@ -1023,10 +1219,7 @@ class DataAugmenter:
             return {}
         prompt = get_user_prompt("qa", context=context)
         try:
-            response_text = self._call_llm(prompt)
-            json_match = re.search(r'```json\s*({.*?})\s*```', response_text, re.DOTALL)
-            if json_match:
-                return json.loads(json_match.group(1))
+            response_text = self._call_llm(prompt, json_mode=True)
             return json.loads(response_text)
         except Exception as e:
             logger.warning(f"QA generation failed: {e}")
@@ -1049,10 +1242,7 @@ class DataAugmenter:
             return []
         prompt = get_user_prompt("keywords", text=text)
         try:
-            response_text = self._call_llm(prompt)
-            json_match = re.search(r'```json\s*(\[.*?\])\s*```', response_text, re.DOTALL)
-            if json_match:
-                return json.loads(json_match.group(1))
+            response_text = self._call_llm(prompt, json_mode=True)
             return json.loads(response_text)
         except Exception as e:
             logger.warning(f"Keyword generation failed: {e}")
@@ -1086,11 +1276,8 @@ class DataAugmenter:
             return {}
         prompt = get_specialized_qa_prompt(context=context, qa_type=qa_type)
         try:
-            response_text = self._call_llm(prompt)
-            json_match = re.search(r'\{.*?\}', response_text, re.DOTALL)
-            if json_match:
-                return json.loads(json_match.group(0))
-            return {}
+            response_text = self._call_llm(prompt, json_mode=True)
+            return json.loads(response_text)
         except Exception as e:
             logger.warning(f"Specialized QA ({qa_type}) failed: {e}")
             return {}
@@ -1108,15 +1295,32 @@ class DataAugmenter:
 
     # --- 非同期メソッド（並列処理用） ---
 
-    async def _call_llm_async(self, prompt: str) -> str:
-        """非同期LLM呼び出し"""
+    async def _call_llm_async(self, prompt: str, system_prompt: str = None, json_mode: bool = False) -> str:
+        """非同期LLM呼び出し
+
+        Args:
+            prompt: ユーザープロンプト
+            system_prompt: システムプロンプト（Noneの場合は"augmentation"を使用）
+            json_mode: Trueの場合、JSON出力を強制する
+        """
         if not self.async_client:
             return ""
-        response = await self.async_client.chat.completions.create(
-            model=os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini"),
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=2000
-        )
+        if system_prompt is None:
+            system_prompt = get_system_prompt("augmentation")
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        kwargs = {
+            "model": get_model_name(),
+            "messages": messages,
+            "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "1024")),
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        response = await self.async_client.chat.completions.create(**kwargs)
+        if not response.choices:
+            return ""
         return response.choices[0].message.content.strip()
 
     async def generate_paraphrase_async(self, text: str) -> str:
@@ -1134,10 +1338,7 @@ class DataAugmenter:
             return {}
         prompt = get_user_prompt("qa", context=context)
         try:
-            response_text = await self._call_llm_async(prompt)
-            json_match = re.search(r'```json\s*({.*?})\s*```', response_text, re.DOTALL)
-            if json_match:
-                return json.loads(json_match.group(1))
+            response_text = await self._call_llm_async(prompt, json_mode=True)
             return json.loads(response_text)
         except Exception as e:
             logger.warning(f"QA generation failed: {e}")
@@ -1176,7 +1377,7 @@ class DataAugmenter:
 # --- 品質管理クラス ---
 class QualityController:
     """データの品質を管理するクラス"""
-    def __init__(self, perplexity_threshold: float = 30000.0, jaccard_threshold: float = 0.85):
+    def __init__(self, perplexity_threshold: float = 1500.0, jaccard_threshold: float = 0.85):
         self.perplexity_threshold = perplexity_threshold
         self.jaccard_threshold = jaccard_threshold
         
@@ -1220,14 +1421,15 @@ class QualityController:
         """MinHashによる重複チェック。重複ならTrueを返す"""
         if not text.strip():
             return True # 空のテキストは重複とみなす
-            
+
         m = MinHash(num_perm=128)
-        # テキストを単語に分割してMinHashを計算
-        words = text.split()
-        if not words:
+        # 文字3-gramでMinHashを計算（日本語は空白区切りでないため）
+        text_stripped = text.strip()
+        n = 3
+        if len(text_stripped) < n:
             return True
-        for d in words:
-            m.update(d.encode('utf8'))
+        for i in range(len(text_stripped) - n + 1):
+            m.update(text_stripped[i:i+n].encode('utf8'))
         
         # LSHで類似する候補を検索
         candidates = self.lsh.query(m)
@@ -1242,12 +1444,13 @@ class QualityController:
 
     def check_safety(self, text: str) -> bool:
         """個人情報などの安全性チェック。安全ならTrueを返す"""
-        # 簡単な正規表現によるチェック
         patterns = {
-            "phone": r'\b\d{2,4}-\d{2,4}-\d{4}\b',
+            # 携帯電話: 0[789]0-XXXX-XXXX / 固定電話: 0X-XXXX-XXXX等
+            "phone": r'(?<!\d)0[789]0-\d{4}-\d{4}(?!\d)|(?<!\d)0\d{1,3}-\d{2,4}-\d{4}(?!\d)',
             "email": r'\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b',
             "credit_card": r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b',
-            "my_number": r'\b\d{12}\b',
+            # マイナンバー12桁（ISBN:978/979、JANコード:45/49を除外）
+            "my_number": r'(?<!\d)(?!(?:978|979|45|49))\d{12}(?!\d)',
         }
         
         for key, pattern in patterns.items():
@@ -1271,9 +1474,9 @@ def main():
     """メイン処理"""
     import argparse
 
-    # config/.envから環境変数を読み込み（スクリプト位置基準の絶対パス）
+    # .envから環境変数を読み込み（スクリプト位置基準の絶対パス）
     PROJECT_ROOT = Path(__file__).parent.parent.parent
-    load_dotenv(PROJECT_ROOT / 'config' / '.env')
+    load_dotenv(PROJECT_ROOT / '.env')
 
     parser = argparse.ArgumentParser(
         description="統合報告書などの複雑なPDFを高精度でLLM学習用データに変換",
@@ -1293,7 +1496,7 @@ def main():
 
     # 品質管理設定
     parser.add_argument("--enable-quality-control", action="store_true", help="品質管理を有効にする")
-    parser.add_argument("--perplexity-threshold", type=float, default=30000.0, help="パープレキシティの閾値")
+    parser.add_argument("--perplexity-threshold", type=float, default=1500.0, help="パープレキシティの閾値（rinna/japanese-gpt2-small目安: 通常<500, ノイズ>1500）")
     parser.add_argument("--jaccard-threshold", type=float, default=0.85, help="Jaccard類似度の閾値（重複判定）")
 
     # データ拡張設定

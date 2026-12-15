@@ -41,7 +41,9 @@ def dict_to_training_data(dict_file: str) -> List[Dict[str, str]]:
 
         # パターン4: 簡潔な説明（brief_definitionがある場合）
         if brief:
-            results.append({"text": f"{headword}は{brief}です。"})
+            # briefは体言止め・複数文の両方がありうるため「〜です。」を機械的に付けると
+            # 「〜する。です。」「〜するです。」と壊れる。見出し+簡潔定義の形が常に安全。
+            results.append({"text": f"{headword}: {brief}"})
             # 簡潔Q&A
             results.append({"text": f"質問: {headword}を簡潔に説明してください。\n回答: {brief}"})
 

@@ -10,17 +10,16 @@ import sys
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent
-from openai import AzureOpenAI
 from dotenv import load_dotenv
 
 # プロンプト定義のインポート
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from prompts import get_system_prompt
+from llm_factory import create_pydanticai_agent
 
 # .envファイルを読み込み（スクリプト位置基準の絶対パス）
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-load_dotenv(PROJECT_ROOT / 'config' / '.env')
+load_dotenv(PROJECT_ROOT / '.env')
 
 # 出力スキーマの定義
 class TranslatedText(BaseModel):
@@ -28,27 +27,32 @@ class TranslatedText(BaseModel):
     text: str = Field(description="英語に翻訳されたテキスト")
 
 
-# Azure OpenAI環境変数を設定
-os.environ['AZURE_OPENAI_ENDPOINT'] = os.getenv('AZURE_OPENAI_ENDPOINT')
-os.environ['AZURE_OPENAI_API_KEY'] = os.getenv('AZURE_OPENAI_API_KEY')
-os.environ['OPENAI_API_VERSION'] = os.getenv('AZURE_OPENAI_API_VERSION', '2024-12-01-preview')
+# Agent の遅延初期化
+_agent = None
 
-_model_name = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME", "gpt-4.1-mini")
-agent = Agent(
-    f"azure:{_model_name}",
-    output_type=TranslatedText,
-    system_prompt=get_system_prompt("english_translation"),
-)
+
+def _get_agent():
+    global _agent
+    if _agent is None:
+        _agent = create_pydanticai_agent(
+            output_type=TranslatedText,
+            system_prompt=get_system_prompt("english_translation"),
+        )
+    return _agent
 
 
 async def translate_text(text: str) -> str:
     """テキストを英語に翻訳"""
     try:
-        result = await agent.run(text)
+        agent = _get_agent()
+        result = await asyncio.wait_for(agent.run(text), timeout=60)
         return result.output.text
+    except asyncio.TimeoutError:
+        print(f"翻訳タイムアウト: {text[:50]}...")
+        return ""
     except Exception as e:
         print(f"翻訳エラー: {e}")
-        return text  # エラー時は元のテキストを返す
+        return ""
 
 
 async def process(data: list, batch_size: int = 10) -> list:
@@ -77,6 +81,8 @@ async def process(data: list, batch_size: int = 10) -> list:
             translated_texts = await asyncio.gather(*tasks)
 
             for translated in translated_texts:
+                if not translated or not translated.strip():
+                    continue
                 results.append({
                     "text": translated,
                     "source": "english"
@@ -90,6 +96,8 @@ async def process(data: list, batch_size: int = 10) -> list:
         translated_texts = await asyncio.gather(*tasks)
 
         for translated in translated_texts:
+            if not translated or not translated.strip():
+                continue
             results.append({
                 "text": translated,
                 "source": "english"

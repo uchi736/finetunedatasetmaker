@@ -15,6 +15,7 @@ PDFフォルダからLLM学習用データセットを一括生成するバッ�
 import json
 import argparse
 import asyncio
+import os
 import sys
 import shutil
 from pathlib import Path
@@ -23,9 +24,9 @@ from datetime import datetime
 from tqdm import tqdm
 from dotenv import load_dotenv
 
-# config/.envから環境変数を読み込み（スクリプト位置基準の絶対パス）
+# .envから環境変数を読み込み（スクリプト位置基準の絶対パス）
 PROJECT_ROOT = Path(__file__).parent.parent
-load_dotenv(PROJECT_ROOT / 'config' / '.env')
+load_dotenv(PROJECT_ROOT / '.env')
 
 # scriptsディレクトリをパスに追加
 sys.path.insert(0, str(Path(__file__).parent))
@@ -89,7 +90,8 @@ def process_single_pdf(
     clean_level: str = "basic",
     save_markdown: bool = False,
     extract_figures: bool = False,
-    convert_tables: bool = False
+    convert_tables: bool = False,
+    use_optimizer: bool = False,
 ) -> Optional[Path]:
     """
     単一PDFを処理してJSONLを出力
@@ -111,7 +113,8 @@ def process_single_pdf(
             use_azure_di=use_azure_di,
             clean_level=clean_level,
             extract_figures=extract_figures,
-            convert_tables=convert_tables
+            convert_tables=convert_tables,
+            use_optimizer=use_optimizer,
         )
 
         chunks = processor.process_pdf(str(pdf_path))
@@ -277,9 +280,13 @@ def process_single_pdf(
                 from augment.expand_to_english import process as translate_en
                 data = [{"text": chunk.text} for chunk in chunks]
                 translated = asyncio.run(translate_en(data))
+                added = 0
                 for item in translated:
-                    results.append({"text": item["text"]})
-                print(f"  英語翻訳追加: {len(translated)}件")
+                    text = item.get("text", "")
+                    if text and text.strip():
+                        results.append({"text": text})
+                        added += 1
+                print(f"  英語翻訳追加: {added}/{len(translated)}件")
             except Exception as e:
                 print(f"  ⚠️ 警告: 英語翻訳失敗: {e}")
 
@@ -399,7 +406,7 @@ def process_jsonl_input(
         ])
 
         if has_llm_augment and "llm_augment" not in completed_phases:
-            MAX_CONCURRENT = 3
+            MAX_CONCURRENT = int(os.getenv("LLM_MAX_CONCURRENT", "8"))
 
             async def _process_all_texts(texts, augmenter, aug_options):
                 sem = asyncio.Semaphore(MAX_CONCURRENT)
@@ -455,7 +462,7 @@ def process_jsonl_input(
             llm_results = asyncio.run(_process_all_texts(texts, augmenter, aug_options))
             results.extend(llm_results)
             _save_checkpoint(checkpoint_dir, stem, "llm_augment", results)
-        elif "llm_augment" not in completed_phases:
+        elif "llm_augment" not in completed_phases and not results:
             for text in texts:
                 results.append({"text": text})
 
@@ -506,9 +513,13 @@ def process_jsonl_input(
                 from augment.expand_to_english import process as translate_en
                 data = [{"text": t} for t in texts]
                 translated = asyncio.run(translate_en(data))
+                added = 0
                 for item in translated:
-                    results.append({"text": item["text"]})
-                print(f"  英語翻訳追加: {len(translated)}件")
+                    text = item.get("text", "")
+                    if text and text.strip():
+                        results.append({"text": text})
+                        added += 1
+                print(f"  英語翻訳追加: {added}/{len(translated)}件")
                 _save_checkpoint(checkpoint_dir, stem, "translation_en", results)
             except Exception as e:
                 print(f"  ⚠️ 警告: 英語翻訳失敗: {e}")
@@ -552,7 +563,8 @@ def pack_jsonl(
     input_path: Path,
     output_path: Path,
     max_seq_len: int,
-    separator: str = "\n\n"
+    separator: str = "\n\n",
+    tokenizer=None
 ) -> int:
     """
     JSONLをパッキングして出力
@@ -573,7 +585,7 @@ def pack_jsonl(
     if not texts:
         return 0
 
-    packed = pack_texts(texts, max_seq_len, separator)
+    packed = pack_texts(texts, max_seq_len, separator, tokenizer=tokenizer)
 
     with open(output_path, 'w', encoding='utf-8') as f:
         for text in packed:
@@ -592,16 +604,42 @@ def merge_jsonl_files(input_files: list[Path], output_path: Path, shuffle: bool 
     Returns:
         dict: {"count": int, "total_chars": int, "total_tokens": int, "is_estimated": bool}
     """
+    import re as _re
+    _noise_heading_num = _re.compile(r'^#+\s*\d+[\.\s]+\d*\s*$')
+    _noise_page_marker = _re.compile(r'^<!--\s*Page\s*\d+\s*-->\s*$')
+
+    def _is_noise(text: str) -> bool:
+        """明らかにノイズな短文を除外 (誤見出し番号・ページマーカーのみ・超短文)"""
+        s = text.strip()
+        if not s:
+            return True
+        if _noise_page_marker.match(s):
+            return True
+        if _noise_heading_num.match(s):
+            return True
+        # 見出しマーカーとページコメントを除いた実質的な内容が短すぎる
+        content = _re.sub(r'<!--.*?-->', '', s)
+        content = _re.sub(r'^#+\s+', '', content, flags=_re.MULTILINE)
+        if len(content.strip()) < 20:
+            return True
+        return False
+
     all_records = []
+    dropped = 0
 
     for file_path in input_files:
         with open(file_path, 'r', encoding='utf-8') as f:
             for line in f:
                 try:
                     record = json.loads(line.strip())
-                    all_records.append(record)
                 except json.JSONDecodeError:
                     continue
+                if _is_noise(record.get("text", "")):
+                    dropped += 1
+                    continue
+                all_records.append(record)
+    if dropped:
+        print(f"  ノイズ除去: {dropped}行")
 
     if shuffle:
         import random
@@ -661,6 +699,8 @@ def main():
     parser.add_argument("--chunk-size", type=int, default=1500, help="チャンクサイズ")
     parser.add_argument("--chunk-overlap", type=int, default=100, help="チャンクオーバーラップ")
     parser.add_argument("--use-azure-di", action="store_true", help="Azure Document Intelligenceを使用")
+    parser.add_argument("--use-optimizer", action="store_true",
+                        help="preprocessing_optimizer でページタイプ判定付き抽出（Azure DI未使用時）")
     parser.add_argument("--save-markdown", action="store_true", help="Azure DI使用時に処理後のMarkdownを保存")
     parser.add_argument("--extract-figures", action="store_true", help="Azure DI使用時に図をVision APIでテキスト化")
     parser.add_argument("--convert-tables", action="store_true", help="HTML形式の表をLLMでテキスト化")
@@ -756,7 +796,7 @@ def main():
     else:
         # PDFフォルダ入力モード
         input_dir = input_path
-        pdf_files = list(input_dir.glob("*.pdf"))
+        pdf_files = sorted(input_dir.rglob("*.pdf"))
         if not pdf_files:
             print(f"エラー: {input_dir} にPDFファイルがありません")
             sys.exit(1)
@@ -790,7 +830,8 @@ def main():
                 clean_level=args.clean_level,
                 save_markdown=args.save_markdown,
                 extract_figures=args.extract_figures,
-                convert_tables=args.convert_tables
+                convert_tables=args.convert_tables,
+                use_optimizer=args.use_optimizer,
             )
             if result:
                 processed_files.append(result)
@@ -806,10 +847,19 @@ def main():
     files_to_merge = processed_files
     if args.pack:
         print(f"\n[Phase 2] パッキング (max_seq_len={args.max_seq_len})")
+        # トークナイザー読み込み（指定時はパッキングにも使用）
+        pack_tokenizer = None
+        if args.tokenizer:
+            try:
+                from transformers import AutoTokenizer
+                pack_tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+                print(f"  トークナイザー読み込み完了: {args.tokenizer}")
+            except Exception as e:
+                print(f"  トークナイザー読み込み失敗: {e}（推定値を使用）")
         packed_files = []
         for jsonl_path in processed_files:
             packed_path = jsonl_path.with_name(f"{jsonl_path.stem}_packed.jsonl")
-            count = pack_jsonl(jsonl_path, packed_path, args.max_seq_len)
+            count = pack_jsonl(jsonl_path, packed_path, args.max_seq_len, tokenizer=pack_tokenizer)
             print(f"  {jsonl_path.name} → {packed_path.name} ({count}件)")
             packed_files.append(packed_path)
         files_to_merge = packed_files

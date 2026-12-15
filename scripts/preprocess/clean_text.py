@@ -102,6 +102,12 @@ class TextCleaner:
         removed_lines = []
         stats = {"original_chars": len(text)}
 
+        # 0a. ゼロ幅文字除去（正規化前に実施）
+        text = self._remove_zero_width_chars(text)
+
+        # 0b. 全角スペース正規化
+        text = self._normalize_ideographic_spaces(text)
+
         # 1. Unicode正規化
         if self.normalize_unicode_flag:
             text = self._normalize_unicode(text)
@@ -131,6 +137,12 @@ class TextCleaner:
         if self.normalize_numbers_flag:
             text = self._normalize_numbers(text)
 
+        # 6.5 URL・メールアドレス除去
+        text = self._remove_urls_emails(text)
+
+        # 6.6 過剰な文字繰り返しの圧縮
+        text = self._collapse_repeated_chars(text)
+
         # 7. 空行の正規化
         text = self._normalize_whitespace(text)
 
@@ -140,12 +152,44 @@ class TextCleaner:
 
         return CleanResult(text=text, removed_lines=removed_lines, stats=stats)
 
+    def _remove_zero_width_chars(self, text: str) -> str:
+        """ゼロ幅文字を除去（ZWSP, ZWJ, BOM等）"""
+        return re.sub('[\u200b\u200c\u200d\u200e\u200f\ufeff\u2060\u00ad]', '', text)
+
+    def _normalize_ideographic_spaces(self, text: str) -> str:
+        """全角スペース（U+3000）を半角スペースに正規化"""
+        return text.replace('\u3000', ' ')
+
+    def _remove_urls_emails(self, text: str) -> str:
+        """URL・メールアドレスを除去"""
+        text = re.sub(r'https?://[\w/:%#\$&\?\(\)~\.=\+\-]+', '', text)
+        text = re.sub(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', '', text)
+        return text
+
+    def _collapse_repeated_chars(self, text: str) -> str:
+        """過剰な文字繰り返しを圧縮（3回以上→2回）"""
+        # ひらがな・カタカナの3回以上の繰り返し
+        text = re.sub(r'([ぁ-んァ-ヴー])\1{2,}', r'\1\1', text)
+        # 感嘆符・疑問符の3回以上の繰り返し
+        text = re.sub(r'([！!？?])\1{2,}', r'\1\1', text)
+        return text
+
+    # 丸数字→括弧付き数字マッピング（NFKCで①→1になるのを防ぐ）
+    _CIRCLED_NUMBER_MAP = {
+        '①': '(1)', '②': '(2)', '③': '(3)', '④': '(4)', '⑤': '(5)',
+        '⑥': '(6)', '⑦': '(7)', '⑧': '(8)', '⑨': '(9)', '⑩': '(10)',
+        '⑪': '(11)', '⑫': '(12)', '⑬': '(13)', '⑭': '(14)', '⑮': '(15)',
+        '⑯': '(16)', '⑰': '(17)', '⑱': '(18)', '⑲': '(19)', '⑳': '(20)',
+    }
+
     def _normalize_unicode(self, text: str) -> str:
         """Unicode正規化（NFKC）"""
+        # 丸数字を括弧付き数字に変換（NFKCで消えるのを防ぐ）
+        for circled, parenthesized in self._CIRCLED_NUMBER_MAP.items():
+            text = text.replace(circled, parenthesized)
         # NFKC: 互換分解 → 合成正規化
         # - 全角英数字 → 半角
         # - ㈱ → (株)
-        # - ① → 1
         # - ｶﾀｶﾅ → カタカナ
         return unicodedata.normalize('NFKC', text)
 

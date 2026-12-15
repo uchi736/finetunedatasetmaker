@@ -12,21 +12,29 @@ from pathlib import Path
 from typing import Optional
 
 
-def estimate_tokens(text: str) -> int:
+def estimate_tokens(text: str, tokenizer=None) -> int:
     """
-    テキストのトークン数を概算
-    日本語: 1文字 ≒ 1-2トークン（保守的に1.5で計算）
-    英語/記号: 1単語 ≒ 1トークン
+    テキストのトークン数を概算（または正確に計算）
+
+    Args:
+        text: テキスト
+        tokenizer: HuggingFace tokenizer（渡された場合は正確な値を返す）
     """
-    # シンプルに文字数ベースで概算
-    # 日本語が多い場合は文字数×1.5程度がトークン数の目安
-    return int(len(text) * 1.5)
+    if tokenizer is not None:
+        return len(tokenizer.encode(text, add_special_tokens=False))
+    # 日本語主体の実測値: Llama-3.1-Swallow-8B トークナイザで本コーパスを実測すると
+    # 0.734 tok/文字（corpus.jsonl 1,868,228字→1,370,572トークン、他ファイルも0.736-0.759）。
+    # 以前は 1.2 としていたため長さを約1.6倍に過大評価し、パック充填率が48.9%
+    # （平均1,002/2048トークン）まで落ちてGPU時間が約2倍になっていた。
+    # 正確な値が必要な場合は tokenizer を渡すこと（上の分岐で厳密計算する）。
+    return int(len(text) * 0.74)
 
 
 def pack_texts(
     texts: list[str],
     max_seq_len: int,
-    separator: str = "\n\n"
+    separator: str = "\n\n",
+    tokenizer=None
 ) -> list[str]:
     """
     テキストをmax_seq_len以下にパッキング
@@ -35,6 +43,7 @@ def pack_texts(
         texts: テキストのリスト
         max_seq_len: 最大シーケンス長（トークン数）
         separator: テキスト間の区切り文字
+        tokenizer: HuggingFace tokenizer（正確なトークン数計算に使用）
 
     Returns:
         パッキングされたテキストのリスト
@@ -42,10 +51,10 @@ def pack_texts(
     packed = []
     current_pack = []
     current_tokens = 0
-    sep_tokens = estimate_tokens(separator)
+    sep_tokens = estimate_tokens(separator, tokenizer)
 
     for text in texts:
-        text_tokens = estimate_tokens(text)
+        text_tokens = estimate_tokens(text, tokenizer)
 
         # 単体でmax_seq_lenを超える場合はそのまま出力
         if text_tokens > max_seq_len:
@@ -86,7 +95,8 @@ def process_jsonl(
     output_file: str,
     max_seq_len: int,
     separator: str = "\n\n",
-    shuffle: bool = False
+    shuffle: bool = False,
+    tokenizer_name: str = None
 ):
     """
     JSONLファイルを読み込み、パッキングして出力
@@ -96,6 +106,13 @@ def process_jsonl(
 
     if not input_path.exists():
         raise FileNotFoundError(f"入力ファイルが見つかりません: {input_file}")
+
+    # トークナイザー読み込み（指定時）
+    tokenizer = None
+    if tokenizer_name:
+        from transformers import AutoTokenizer
+        print(f"トークナイザー読み込み中: {tokenizer_name}")
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
 
     # テキストを読み込み
     texts = []
@@ -116,7 +133,7 @@ def process_jsonl(
         random.shuffle(texts)
 
     # パッキング
-    packed_texts = pack_texts(texts, max_seq_len, separator)
+    packed_texts = pack_texts(texts, max_seq_len, separator, tokenizer=tokenizer)
 
     # 出力
     with open(output_path, 'w', encoding='utf-8') as f:
@@ -126,7 +143,7 @@ def process_jsonl(
     # 統計
     total_chars_before = sum(len(t) for t in texts)
     total_chars_after = sum(len(t) for t in packed_texts)
-    avg_tokens_per_pack = sum(estimate_tokens(t) for t in packed_texts) / len(packed_texts) if packed_texts else 0
+    avg_tokens_per_pack = sum(estimate_tokens(t, tokenizer) for t in packed_texts) / len(packed_texts) if packed_texts else 0
 
     print(f"出力: {len(packed_texts)}件")
     print(f"圧縮率: {len(texts)} → {len(packed_texts)} ({len(packed_texts)/len(texts)*100:.1f}%)")
@@ -148,6 +165,8 @@ def main():
                         help="テキスト間の区切り文字")
     parser.add_argument("--shuffle", action="store_true",
                         help="パッキング前にシャッフル")
+    parser.add_argument("--tokenizer",
+                        help="トークナイザーのモデル名（正確なトークン数計算に使用）")
 
     args = parser.parse_args()
 
@@ -156,7 +175,8 @@ def main():
         output_file=args.output,
         max_seq_len=args.max_seq_len,
         separator=args.separator,
-        shuffle=args.shuffle
+        shuffle=args.shuffle,
+        tokenizer_name=args.tokenizer
     )
 
 

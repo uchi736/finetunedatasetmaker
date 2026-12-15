@@ -67,7 +67,7 @@ class AzureDocumentIntelligenceProcessor:
             self.llm = AzureChatOpenAI(
                 azure_endpoint=azure_endpoint,
                 api_key=azure_api_key,
-                api_version=getattr(config, 'azure_openai_api_version', '2024-02-15-preview'),
+                api_version=getattr(config, 'azure_openai_api_version', '2024-12-01-preview'),
                 azure_deployment=azure_deployment,
                 temperature=0.1,
                 max_tokens=512

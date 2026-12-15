@@ -1,17 +1,21 @@
 # LLM継続事前学習データセット作成パイプライン
 
-PDFから継続事前学習用のJSONLデータセットを作成し、データ拡張を行うツール群です。
+PDFから継続事前学習（CPT）用のJSONLデータセットを作成し、データ拡張・パッキングを行うツール群です。
 
 ## フォルダ構成
 
 ```
-c:\work\finetune\
+cpt-data-pipeline/
 ├── scripts/
-│   ├── pipeline.py                   # 統合パイプライン（一括実行）
+│   ├── batch_pipeline.py             # PDFフォルダ一括処理パイプライン（推奨）
+│   ├── pipeline.py                   # 単一PDF向けステップ指定パイプライン
+│   ├── prompts.py                    # LLM拡張用プロンプト集
+│   ├── llm_factory.py                # LLMクライアント生成
 │   ├── extract/
-│   │   └── datasetmaker.py           # PDF→JSONL変換
+│   │   └── datasetmaker.py           # PDF→JSONL変換（PyMuPDF / Azure DI）
 │   ├── augment/
 │   │   ├── expand_dictionary.py      # 辞書から用語定義テキスト生成
+│   │   ├── expand_from_dict.py       # 辞書→学習データ変換
 │   │   ├── expand_elaboration.py     # 専門用語に説明追加
 │   │   ├── expand_generalized.py     # 専門用語→一般用語置換
 │   │   ├── expand_keywords.py        # キーワード抽出・説明
@@ -19,119 +23,158 @@ c:\work\finetune\
 │   │   ├── expand_to_english.py      # 英語翻訳（LLM使用）
 │   │   └── expand_graph_relations.py # ナレッジグラフ関係性テキスト化（LLM使用）
 │   └── preprocess/
-│       ├── preprocess_dataset.py     # Dolly-JAフォーマット変換
-│       └── azure_di_processor.py     # Azure Document Intelligence処理
+│       ├── azure_di_processor.py     # Azure Document Intelligence処理
+│       ├── clean_text.py             # テキストクリーニング
+│       ├── pack_sequences.py         # シーケンスパッキング
+│       └── preprocess_dataset.py     # Dolly-JAフォーマット変換
 ├── tools/
-│   └── jsonl_viewer.py               # Streamlit JSONLビューアー
+│   ├── jsonl_viewer.py               # Streamlit JSONLビューアー
+│   └── pipeline_app.py               # Streamlit パイプラインUI
 ├── data/
 │   ├── input/                        # 入力PDF
 │   ├── output/                       # 出力JSONL
-│   └── dict/                         # 専門用語辞書
-├── config/
-│   └── .env                          # 環境変数（API Key等）
-├── graph.json                        # ナレッジグラフ（用語間関係）
+│   ├── dict/terms.json               # 専門用語辞書
+│   └── graph/graph.json              # ナレッジグラフ
+├── .env                              # 環境変数（API Key等）
+├── .streamlit/config.toml            # Streamlit設定
+├── requirements.txt
 └── README.md
 ```
 
 ## 処理フロー
 
+```mermaid
+flowchart TD
+    subgraph P1["Phase 1: 抽出"]
+        PDF[("data/input/*.pdf")]
+        DI["Azure Document Intelligence<br/>(azure_di_processor.py)"]
+        DM["datasetmaker.py<br/>チャンク分割・画像/表抽出"]
+        PRE[("*_preprocessed.jsonl")]
+        PDF --> DI --> DM
+        PDF -.PyMuPDF直接.-> DM
+        DM --> PRE
+    end
+
+    subgraph P2["Phase 2: データ拡張"]
+        DICT[("data/dict/terms.json")]
+        GRAPH[("data/graph/graph.json")]
+
+        subgraph NoLLM["辞書ベース (LLM不要)"]
+            EDICT["expand_dictionary"]
+            EELAB["expand_elaboration"]
+            EGEN["expand_generalized"]
+            EKEY["expand_keywords"]
+        end
+
+        subgraph LLM["LLM使用"]
+            EQA["expand_qa_difficult"]
+            EEN["expand_to_english"]
+            EGR["expand_graph_relations"]
+        end
+
+        AUG[("*_dictionary / *_elaboration /<br/>*_generalized / *_keywords /<br/>*_qa_difficult / *_en /<br/>graph_relations .jsonl")]
+
+        PRE --> NoLLM
+        PRE --> LLM
+        DICT --> NoLLM
+        DICT --> EQA
+        GRAPH --> EGR
+        NoLLM --> AUG
+        LLM --> AUG
+    end
+
+    subgraph P3["Phase 3: 統合・整形"]
+        CLEAN["clean_text.py<br/>正規化・重複除去"]
+        PACK["pack_sequences.py<br/>シーケンスパッキング"]
+        OUT[("train.jsonl")]
+        AUG --> CLEAN --> PACK --> OUT
+    end
 ```
-[Phase 1: 抽出]
-data/input/*.pdf
-    ↓ scripts/extract/datasetmaker.py
-data/output/*_preprocessed.jsonl
 
-[Phase 2: データ拡張]
-data/output/*_preprocessed.jsonl + data/dict/terms.json
-    ↓ scripts/augment/expand_*.py
-data/output/*_dictionary.jsonl      # 用語定義
-data/output/*_elaboration.jsonl     # 説明追加
-data/output/*_generalized.jsonl     # 一般化
-data/output/*_keywords.jsonl        # キーワード
-data/output/*_qa_difficult.jsonl    # Q&A
-data/output/*_en.jsonl              # 英語翻訳
+## セットアップ
 
-graph.json
-    ↓ scripts/augment/expand_graph_relations.py
-data/output/graph_relations.jsonl   # 用語間関係テキスト
+### 環境変数（`.env`）
 
-[Phase 3: 統合・清掃]
-    ↓ scripts/preprocess/*.py
-最終データセット
-```
-
-## 使い方
-
-### 環境変数の設定
-
-`config/.env`:
 ```
 AZURE_OPENAI_ENDPOINT=https://your-endpoint.openai.azure.com
 AZURE_OPENAI_API_KEY=your-api-key
 AZURE_OPENAI_API_VERSION=2024-12-01-preview
+AZURE_OPENAI_MODEL=gpt-4o
 AZURE_DI_ENDPOINT=https://your-di-endpoint.cognitiveservices.azure.com
 AZURE_DI_API_KEY=your-di-api-key
+
+# オプション: preprocessing_optimizer（--use-optimizer 使用時）
+PREPROCESSING_OPTIMIZER_PATH=C:\work\RAG\preprocessing_optimizer
 ```
 
-### 1. PDF→JSONL変換（datasetmaker.py）
+### 依存パッケージ
 
 ```powershell
-# 基本（チャンク分割のみ）
-python scripts/extract/datasetmaker.py data/input/sample.pdf --output data/output/sample.jsonl
-
-# 高品質抽出（Azure Document Intelligence使用）
-python scripts/extract/datasetmaker.py data/input/sample.pdf --output data/output/sample.jsonl --use-azure-di
-
-# LLM学習用（データ拡張あり）
-python scripts/extract/datasetmaker.py data/input/sample.pdf --output data/output/sample.jsonl --use-azure-di --enable-augmentation --aug-paraphrase --aug-qa
-
-# フル装備
-python scripts/extract/datasetmaker.py data/input/sample.pdf --output data/output/sample.jsonl --chunk-size 2000 --use-azure-di --enable-quality-control --enable-augmentation --aug-paraphrase --aug-qa --aug-summary --aug-elaboration
+pip install -r requirements.txt
 ```
 
-**オプション一覧**:
+## 使い方
+
+### 1. バッチパイプライン（推奨: `scripts/batch_pipeline.py`）
+
+PDFフォルダを一括処理して最終的な`train.jsonl`を生成します。
+
+```powershell
+# 抽出のみ
+python scripts/batch_pipeline.py data/input/ -o data/output/train.jsonl
+
+# データ拡張あり
+python scripts/batch_pipeline.py data/input/ -o data/output/train.jsonl --augment
+
+# フル装備（Azure DI + 拡張 + パッキング）
+python scripts/batch_pipeline.py data/input/ -o data/output/train.jsonl `
+    --use-azure-di --augment --pack --max-seq-len 2048
+
+# チェックポイントから再開
+python scripts/batch_pipeline.py data/input/ -o data/output/train.jsonl --resume
+```
+
+**主なオプション**:
 
 | オプション | 説明 |
 |-----------|------|
-| `--chunk-size` | チャンクサイズ（デフォルト: 1500） |
-| `--chunk-overlap` | オーバーラップ（デフォルト: 100） |
+| `--chunk-size` / `--chunk-overlap` | チャンク分割設定（デフォルト: 1500 / 100） |
 | `--use-azure-di` | Azure Document Intelligence使用 |
-| `--no-extract-images` | 画像抽出を無効化 |
-| `--no-extract-tables` | 表抽出を無効化 |
-| `--enable-quality-control` | 品質管理（重複・低品質除去） |
-| `--enable-augmentation` | データ拡張を有効化 |
-| `--aug-paraphrase` | 言い換え生成 |
-| `--aug-qa` | Q&A生成 |
-| `--aug-summary` | 要約生成 |
-| `--aug-keywords` | キーワード抽出 |
-| `--aug-elaboration` | 詳細化 |
-| `--aug-translation-en` | 英語翻訳 |
-| `--aug-translation-zh` | 中国語翻訳 |
-| `--aug-discussion` | 議論形式生成 |
+| `--use-optimizer` | [preprocessing_optimizer](../../RAG/preprocessing_optimizer) でページタイプ判定付き抽出（Azure DI非使用時の精度向上） |
+| `--save-markdown` | Azure DI処理後のMarkdownを保存 |
+| `--extract-figures` | 図をVision APIでテキスト化 |
+| `--convert-tables` | HTML形式の表をLLMでテキスト化 |
+| `--augment` | データ拡張を一括有効化 |
+| `--aug-paraphrase` / `--aug-qa` / `--aug-summary` / `--aug-keywords` | 個別LLM拡張 |
+| `--aug-translation-en` / `--aug-translation-zh` / `--aug-discussion` | 翻訳・議論拡張 |
+| `--aug-dictionary` / `--aug-generalized` | 辞書ベース拡張（LLM不要） |
+| `--aug-graph` | ナレッジグラフ関係性テキスト化 |
+| `--dict-file` / `--graph-file` | 辞書・グラフのパス |
+| `--pack` / `--max-seq-len` | シーケンスパッキング |
+| `--clean-level` | `off` / `basic` / `aggressive` |
+| `--no-toc-removal` | 目次除去を無効化 |
+| `--no-shuffle` | 最終マージ時にシャッフルしない |
+| `--keep-intermediate` | 中間ファイルを保持 |
+| `--tokenizer` | トークナイザ名（例: `llm-jp/llm-jp-3-13b`） |
+| `--resume` | チェックポイントから再開 |
 
-### 2. 統合パイプライン（pipeline.py）
+### 2. ステップ指定パイプライン（`scripts/pipeline.py`）
 
 ```powershell
-# 基本使用（辞書ベースの拡張のみ）
-python scripts/pipeline.py data/input/sample.pdf -o output.jsonl --steps extract,dictionary,elaboration
+# 抽出＋辞書ベース拡張
+python scripts/pipeline.py data/input/sample.pdf -o output.jsonl `
+    --steps extract,dictionary,elaboration
 
-# フル実行（LLM拡張も含む）
+# フル実行
 python scripts/pipeline.py data/input/sample.pdf --steps all --use-azure-di
 
-# 既存JSONLに拡張追加
+# 既存JSONLに拡張を追加
 python scripts/pipeline.py --input existing.jsonl --steps qa,english
 ```
 
-**利用可能なステップ**:
-- `extract` - PDF抽出
-- `dictionary` - 辞書から用語定義追加
-- `elaboration` - 用語に括弧説明追加
-- `generalized` - 専門用語を一般表現に置換
-- `keywords` - キーワード抽出・Markdown化
-- `qa` - Q&Aペア生成（LLM）
-- `english` - 英語翻訳（LLM）
+**ステップ**: `extract` / `dictionary` / `elaboration` / `generalized` / `keywords` / `qa` / `english`
 
-### 3. 個別スクリプト実行
+### 3. 個別スクリプト
 
 **辞書ベース（LLM不要）**:
 ```powershell
@@ -148,28 +191,19 @@ python scripts/augment/expand_to_english.py
 python scripts/augment/expand_graph_relations.py
 ```
 
-### 4. ナレッジグラフ関係性テキスト化
-
-`graph.json`から用語間の関係を自然な日本語テキストに変換：
+### 4. Streamlit UI
 
 ```powershell
-python scripts/augment/expand_graph_relations.py
-```
-
-**出力例**:
-```json
-{"text": "ガス軸受は軸受の一種で、軸支持や油潤滑軸受と関連し、電動ターボ機械や輸送機器に適用される。", "node": "ガス軸受", "relation_count": 15}
-```
-
-### 5. JSONLビューアー
-
-```powershell
+# JSONLビューアー
 streamlit run tools/jsonl_viewer.py
+
+# パイプライン実行UI
+streamlit run tools/pipeline_app.py
 ```
 
-## 専門用語辞書フォーマット
+## データフォーマット
 
-`data/dict/terms.json`:
+### 専門用語辞書（`data/dict/terms.json`）
 
 ```json
 {
@@ -186,9 +220,7 @@ streamlit run tools/jsonl_viewer.py
 }
 ```
 
-## ナレッジグラフフォーマット
-
-`graph.json`:
+### ナレッジグラフ（`data/graph/graph.json`）
 
 ```json
 {
@@ -204,16 +236,9 @@ streamlit run tools/jsonl_viewer.py
 }
 ```
 
-**エッジタイプ**:
-- `RELATED_TO` - 関連
-- `APPLIES_TO` - 適用
-- `IS_A` - 分類
-- `AFFECTS` - 影響
-- `HAS_ATTRIBUTE` - 属性
-- `PART_OF` - 構成要素
-- `BELONGS_TO_CATEGORY` - カテゴリ
+**エッジタイプ**: `RELATED_TO` / `APPLIES_TO` / `IS_A` / `AFFECTS` / `HAS_ATTRIBUTE` / `PART_OF` / `BELONGS_TO_CATEGORY`
 
-## 出力JSONL形式
+### 出力JSONL形式
 
 ```jsonl
 {"text": "...", "augmentation_type": "dictionary"}
