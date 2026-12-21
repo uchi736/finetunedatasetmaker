@@ -26,7 +26,7 @@
   - 原文は全部入れる (原文だけで量を超える場合は、乱数の種で決まる順に量まで入れる)
   - 拡張した文章は、残りの量を「元のチャンクごとに均等」に埋める (チャンクを一巡しながら 1 本ずつ取る)。
     kind_share で種類ごとの割合を指定できる (例: spa 0.9、sog 0.1)
-  - 取り置き (exclude_docs) の文書の原文と、そこから作った拡張は入れない
+  - 取り置き (exclude_docs) の文書の原文と、そこから作った拡張は入れない (拡張に docs の欄があれば、どれか 1 つでも取り置きなら外す)
   - 量が足りない層があると build は止まる (--allow-short で、あるだけ使って続行)
   - 系列長を超える長い文章は、行や文の切れ目で分けてから詰める (pack.split_long: false で止められる)
   - 原文は文書の順のまま詰める (pack.keep_doc_order: false で、混ぜて詰める前の動きに戻せる)
@@ -121,7 +121,9 @@ def load_source(src: dict, layer: str, role: str, min_chars: int) -> tuple[list[
                 recs.append({"text": text, "layer": layer, "role": role, "kind": str(kind), "doc": str(doc),
                              "group": f"{os.path.basename(p)}#{grp if grp is not None else i}",
                              "file": os.path.relpath(p, ROOT) if str(p).startswith(str(ROOT)) else p,
-                             "rights": r.get("rights"), "ord": len(recs)})
+                             "rights": r.get("rights"), "ord": len(recs),
+                             # 複数の文書から作った拡張 (SoG など) は、元の文書の全部を持つ。取り置きの判定に使う
+                             "docs": [str(x) for x in (r.get("docs") or [])]})
     return recs, []
 
 
@@ -210,8 +212,10 @@ def select(cfg: dict, counter: Counter_, allow_short: bool, verbose: bool = True
             r, m = load_source(src, name, "original", min_chars); o += r; missing += [(name, x) for x in m]
         for src in lc.get("augmented", []) or []:
             r, m = load_source(src, name, "augmented", min_chars); a += r; missing += [(name, x) for x in m]
-        n_ex = sum(1 for r in o + a if r["doc"] in excl)
-        o = [r for r in o if r["doc"] not in excl]; a = [r for r in a if r["doc"] not in excl]
+        def held(r):     # 取り置きの文書が 1 つでも元になっていれば外す (SoG は複数の文書をまたぐ)
+            return r["doc"] in excl or any(x in excl for x in r.get("docs", []))
+        n_ex = sum(1 for r in o + a if held(r))
+        o = [r for r in o if not held(r)]; a = [r for r in a if not held(r)]
         for part in (o, a):
             for r, n in zip(part, counter.count([r["text"] for r in part])):
                 r["n"] = n

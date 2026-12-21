@@ -1,0 +1,11 @@
+{
+ "file": "chunk_reference_rules.py",
+ "origin": "llm-graph-builder/backend/src/chunk_reference_rules.py",
+ "commit": "b7d8c6f6ad7bb2d184bd55e23b0482bc3c400cfa",
+ "commit_date": "2026-11-17",
+ "sha256": "50d3579f6b69f36e496521f15ecf58faa8dd117f8c81d501ea1f516b495f3a22",
+ "rule_version": "2",
+ "license": "Apache-2.0",
+ "copied": "2026-12-20",
+ "note": "中身は変更しない。元の更新は自動では取り込まない。取り込むときは写し直し、sha256 と commit を更新して score_sog_links.py で採点する"
+}

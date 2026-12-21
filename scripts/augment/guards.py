@@ -307,7 +307,12 @@ def context_block(chunks: list[dict], i: int) -> str:
         if not chunks[i].get("part"):
             return ""
         head = chunks[i].get("head", "")
-        tail = chunks[i - 1]["text"].strip()[-300:] if i > 0 and chunks[i - 1].get("section") == chunks[i].get("section") else ""
+        # 節名だけでは、別文書（評価用の文書を含む）の本文を拾うことがある。
+        current = chunks[i]
+        same_section = (i > 0 and current.get("doc") and current.get("section")
+                        and chunks[i - 1].get("doc") == current["doc"]
+                        and chunks[i - 1].get("section") == current["section"])
+        tail = chunks[i - 1]["text"].strip()[-300:] if same_section else ""
     else:
         head, tail = context_for(chunks, i)
     if not head and not tail:

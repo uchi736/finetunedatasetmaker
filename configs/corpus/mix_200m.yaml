@@ -23,7 +23,9 @@ layers:
       - {path: data/dummy_main_v3/corpus_md_fig.jsonl}  # ダミー文書 341 本を見出しで分けたチャンクに、図 132 枚を読み取った文章を差し込んだもの (2026-11-22)
     augmented:
       - {path: data/dummy_main_v3/aug/spa_qwen36.jsonl, kind: spa}   # Qwen3.6 で作った SPA の拡張 (scripts/augment/run_spa_passes.sh)
-      - {path: data/dummy_main_v3/aug/sog.jsonl, kind: sog}
+      # SoG (arXiv 2505.00979) の拡張。scripts/augment/sog_graph.py → sog_agent_jobs.py → sog_agent.workflow.js で作る (2026-12-18)。
+      # 量産の回ごとに aug/sog/w<番号>/ に出す。試作 (aug/sog/pilot) は入れない。複数の文書から作るので docs の欄で取り置きを判定する
+      - {path: data/dummy_main_v3/aug/sog/w*/sog_agent.jsonl, kind: sog}
     kind_share: {spa: 0.9, sog: 0.1}            # 拡張の中での種類ごとの割合
   replay:
     role: リプレイ (一般のデータ)
