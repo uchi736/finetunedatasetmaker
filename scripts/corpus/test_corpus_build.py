@@ -188,9 +188,22 @@ def test_fetch(d: Path):
     return True
 
 
+def test_holdout_file_required(d: Path):
+    """明示した除外一覧が無効なときは、量の不足を許した場合でも書き出さない。"""
+    fixture(d)
+    held, out = d / "holdout.txt", d / "out"
+    held.unlink()
+    for data in (None, b"", b"  # comment\n\n", b"\xff"):
+        if data is not None:
+            held.write_bytes(data)
+        p = run(BUILD, "build", "--config", str(d / "cfg.yaml"), "--out", str(out), "--allow-short", ok=False)
+        assert p.returncode and "holdout.txt" in p.stderr and not out.exists(), (data, p.stderr)
+
+
 def test_multi_doc_holdout(d: Path):
     """複数の文書から作った拡張 (SoG) は、元の文書のどれか 1 つでも取り置きなら外す (2026-12-18)。"""
     fixture(d)
+    (d / "holdout.txt").write_text("DS-07\n", encoding="utf-8-sig")
     sog = rows(d / "sog.jsonl")
     sog.append({"text": sent("Mcross", 0), "doc": "DS-00", "docs": ["DS-00", "DS-07"], "src_key": "sog:x", "kind": "sog"})
     sog.append({"text": sent("Mcross", 1), "doc": "DS-00", "docs": ["DS-00", "DS-01"], "src_key": "sog:y", "kind": "sog"})
@@ -206,7 +219,7 @@ def test_multi_doc_holdout(d: Path):
 
 if __name__ == "__main__":
     n = 0
-    for fn in (test_build, test_multi_doc_holdout, test_split_long, test_doc_order, test_short, test_assumed_original, test_missing_input, test_fetch):
+    for fn in (test_build, test_holdout_file_required, test_multi_doc_holdout, test_split_long, test_doc_order, test_short, test_assumed_original, test_missing_input, test_fetch):
         with tempfile.TemporaryDirectory() as td:
             r = fn(Path(td)); n += 1
             print(f"OK {fn.__name__}" + ("" if r is not False else " (一部を飛ばした)"))

@@ -21,6 +21,7 @@ Graph Builder とデータベースは使用しない。生成は OpenAI 互換�
   links.json   参照リンクの結果と入力のハッシュ    graph/      組 (sog_graph.py・sog_agent_jobs.py と同じ形)
   gen/<モデルと設定>/  settings.json、texts.jsonl (採用)、texts.jsonl.rejected (不採用)、trial.json、summary.json
 止めても、同じ指定で起動し直せば続きから作る。モデル・設定・指示文のどれかが変わると別のフォルダになり、混ざらない。
+同じ生成条件でエンドポイントを切り替える場合は、新しい実行フォルダを指定する。
 同じ置き場で同時に動かせるのは 1 つだけである (置き場の .lock で確かめる)。
 """
 from __future__ import annotations
@@ -50,6 +51,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import sog_links as L  # noqa: E402
+from sog_options import parse_extra_body, validate_extra_body  # noqa: E402
 
 SELECTED = f"selected{L.TAG}_h1.jsonl"
 AVG_TOKENS = 884          # 参照 1 ホップの文章 1 本の平均 (12/18 の試作 12 本、Gemma 4 12B のトークナイザ)。書いた後は実測に替える
@@ -90,16 +92,27 @@ def read_json(path: Path) -> dict:
         return {}
 
 
-def read_lines(path: Path) -> list[dict]:
-    """追記で書いている JSONL を読む。強制終了で改行まで書けなかった最後の行だけは、ファイルから取り除く。"""
+def read_lines(path: Path, *, resume: bool = False) -> list[dict]:
+    """通常は読み取りのみ。追記を再開するときだけ、強制終了で書きかけになった末尾を修復する。"""
     path = Path(path)
     if not path.exists():
         return []
     data = path.read_bytes()
-    good = data.rfind(b"\n") + 1
-    if good < len(data):
-        os.truncate(path, good)
-    return [json.loads(x) for x in data[:good].splitlines() if x.strip()]
+    if resume and data and not data.endswith(b"\n"):
+        start = data.rfind(b"\n") + 1
+        try:
+            json.loads(data[start:])
+        except ValueError:
+            os.truncate(path, start)
+            data = data[:start]
+        else:
+            # 改行だけを欠く完全なレコードは残す。
+            with path.open("ab") as fh:
+                fh.write(b"\n")
+    try:
+        return [json.loads(x) for x in data.splitlines() if x.strip()]
+    except ValueError:
+        raise JobError(f"{path.name} の JSON が不完全である。生成履歴を確認する。") from None
 
 
 class Job:
@@ -204,6 +217,7 @@ def do_links(job: Job, a) -> None:
     job.update(step="トークン数の計算")
     tokens = Tokens()
     write_json(job.run / "links.json", {
+        "selected_sha256": L.sha256(graph / SELECTED),
         "input": inp, "rules": rules, "created": time.time(), "chunks": len(g["idx"]), "docs": g["docs"], "held_docs": len({c["doc"] for c in C} & held),
         "held_unknown": unknown, "to_held": g["to_held"],
         "source_tokens": tokens.count([C[i]["text"] for i in g["idx"]]), "token_mode": tokens.mode, "avg_tokens": AVG_TOKENS,
@@ -216,11 +230,9 @@ def do_links(job: Job, a) -> None:
 # ---------------------------------------------------------------- 2. 生成と検査
 def settings_of(a) -> dict:
     try:
-        extra = json.loads(a.extra_body) if a.extra_body else {}
-    except ValueError:
-        extra = None
-    if not isinstance(extra, dict):
-        raise JobError("追加のリクエスト設定 (--extra-body) が JSON オブジェクトの形式でない。")
+        extra = parse_extra_body(a.extra_body)
+    except ValueError as e:
+        raise JobError(str(e)) from None
     return {"model": a.model, "extra_body": extra, "temperature": TEMPERATURE, "max_tokens": MAX_TOKENS,
             "context_scope": "same_document",
             "scripts": {Path(n).name: L.sha256(ROOT / n) for n in TEXT_SCRIPTS}}
@@ -264,14 +276,32 @@ def load_run(run: Path) -> tuple[dict, list[dict], list[dict]]:
     for path, digest in ((src, inp["sha256"]), (inp["holdout"] and Path(inp["holdout"]), inp["holdout_sha256"])):
         if path and (not path.is_file() or L.sha256(path) != digest):
             raise JobError(f"入力 {path.name} が、参照関係の抽出後に更新されている。新しい実行フォルダで、参照関係の抽出から再度実行する。")
-    sel = read_lines(run / "graph" / SELECTED)
+    # 選定ファイルは追記ログと異なり、読み込み時に末尾を切り捨てない。
+    try:
+        raw = (run / "graph" / SELECTED).read_bytes()
+        sel = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        keys = {key_of(p) for p in sel}
+    except (OSError, ValueError, KeyError, TypeError):
+        raise JobError("チャンクペアの選定ファイルを読み込めない。新規作成から抽出し直す。") from None
+    if len(sel) != links["pairs"] or len(keys) != len(sel):
+        raise JobError("選定したチャンクペアの件数が一致しないか、キーが重複している。新規作成から抽出し直す。")
     if not sel:
         raise JobError("生成の対象となるチャンクペアがない。コーパスに、別の文書への参照が見つからなかった。")
     # 修正前に抽出した組でも、除外文書を生成・出力に渡さない。
     C = L.load_corpus(src)
     held = L.load_holdout(inp["holdout"])
-    if any(C[i]["doc"] in held for p in sel for i in p["chunks"]):
-        raise JobError("チャンクペアに評価用の除外文書が含まれている。新規作成から参照関係を抽出し直す。")
+    for p in sel:
+        indices = p.get("chunks")
+        if (not isinstance(indices, list) or len(indices) != 2
+                or any(type(i) is not int or i < 0 or i >= len(C) for i in indices)):
+            raise JobError("選定したチャンクペアの行番号が不正である。新規作成から抽出し直す。")
+        docs = [C[i]["doc"] for i in indices]
+        if held.intersection(docs):
+            raise JobError("チャンクペアに評価用の除外文書が含まれている。新規作成から参照関係を抽出し直す。")
+        if p.get("docs") != docs:
+            raise JobError("選定したチャンクペアと原文の文書 ID が一致しない。新規作成から抽出し直す。")
+    if "selected_sha256" in links and hashlib.sha256(raw).hexdigest() != links["selected_sha256"]:
+        raise JobError("抽出後にチャンクペアの選定ファイルが変更された。新規作成から抽出し直す。")
     return links, C, sel
 
 
@@ -313,6 +343,25 @@ def record(C: list[dict], p: dict, text: str, s: dict, corpus: str) -> dict:
             "corpus": corpus, "model": s["model"], "made_by": "sog_pipeline"}
 
 
+def checked_history(gen: Path, sel: list[dict], model: str, *, resume: bool = False) -> tuple[list[dict], list[dict]]:
+    """再開・出力の前に、採否の記録が今回の選定結果と対応しているかを検査する。"""
+    ok = read_lines(gen / "texts.jsonl", resume=resume)
+    ng = read_lines(gen / "texts.jsonl.rejected", resume=resume)
+    if any(not isinstance(r, dict) or not isinstance(r.get("key"), str) for r in ok + ng):
+        raise JobError("生成履歴にキーがない。生成結果を確認する。")
+    if len({r["key"] for r in ok}) != len(ok):
+        raise JobError("採用した生成文のキーが重複している。生成結果を確認する。")
+    pairs = {key_of(p): p for p in sel}
+    for row in ok + ng:
+        pair = pairs.get(row.get("key"))
+        if pair is None or pair["chunks"] != row.get("src_idxs"):
+            raise JobError("生成文と参照元のチャンクペアが一致しない。参照関係の抽出からやり直す。")
+    for row in ok:
+        if row.get("model") != model or row.get("docs") != pairs[row["key"]]["docs"]:
+            raise JobError("採用した生成文のモデル名または文書 ID が記録と一致しない。生成結果を確認する。")
+    return ok, ng
+
+
 def summarize(gen: Path, n_sel: int) -> dict:
     ok, ng = read_lines(gen / "texts.jsonl"), read_lines(gen / "texts.jsonl.rejected")
     done = {r["key"] for r in ok}
@@ -334,14 +383,22 @@ def do_write(job: Job, a, trial: bool) -> None:
         raise JobError("同時実行数は 1〜8 とする。")
     links, C, sel = load_run(job.run)
     s = settings_of(a)
-    check_endpoint(a.endpoint, a.model)
     gen = job.run / "gen" / slug(s)
+    # 既存の生成結果を同じ名前で再開できるよう、保存先の命名規則は維持する。
+    if gen.exists() and any(gen.iterdir()):
+        previous = read_json(gen / "settings.json")
+        if (previous.get("endpoint") or "").rstrip("/") != a.endpoint.rstrip("/"):
+            raise JobError("既存の生成結果と LLM エンドポイントが異なる。接続先を戻すか、新規作成から開始する。")
+        if any(previous.get(k) != v for k, v in s.items()):
+            raise JobError("既存の生成結果と生成条件が異なる。新規作成から開始する。")
+    ok, ng = checked_history(gen, sel, s["model"], resume=True)
+    done = {r["key"] for r in ok}
+    tries = collections.Counter(r["key"] for r in ng)
+    check_endpoint(a.endpoint, a.model)
     gen.mkdir(parents=True, exist_ok=True)
     write_json(gen / "settings.json", {**s, "endpoint": a.endpoint, "concurrency": a.concurrency, "updated": time.time()})
     job.update(gen=gen.name)
     acc_p, rej_p = gen / "texts.jsonl", gen / "texts.jsonl.rejected"
-    done = {r["key"] for r in read_lines(acc_p)}
-    tries = collections.Counter(r["key"] for r in read_lines(rej_p))
     if trial:                                                   # まだ書いていない組から無作為に取る
         order = sel[:]
         random.Random(42).shuffle(order)
@@ -435,15 +492,18 @@ def do_export(job: Job, a) -> None:
     gen = job.run / "gen" / (a.gen or slug(settings_of(a)))
     if gen.parent != job.run / "gen" or not (gen / "settings.json").is_file():
         raise JobError("出力対象の生成文がない。先にサンプル生成または全件生成を実行する。")
-    rows = read_lines(gen / "texts.jsonl")
+    settings = read_json(gen / "settings.json")
+    if not settings.get("model") or not settings.get("endpoint"):
+        raise JobError("生成時のモデル名またはエンドポイントの記録がない。生成結果を確認する。")
+    try:
+        validate_extra_body(settings.get("extra_body", {}))
+    except ValueError as e:
+        raise JobError(f"保存した生成条件を確認する。{e}") from None
+    rows, _ = checked_history(gen, sel, settings["model"])
     if not rows:
         raise JobError("採用した生成文がない。")
-    settings = read_json(gen / "settings.json")
-    sources = {key_of(p): p["chunks"] for p in sel}
     for row in rows:
-        indices = row.get("src_idxs")
-        if not indices or sources.get(row.get("key")) != indices:
-            raise JobError("生成文と参照元のチャンクペアが一致しない。参照関係の抽出からやり直す。")
+        indices = row["src_idxs"]
         # 旧版は同じ節名なら別文書の末尾も渡した。影響のない旧結果だけは引き続き出力できる。
         if settings.get("context_scope") != "same_document" and any(
             i > 0 and C[i].get("part") and C[i - 1]["doc"] != C[i]["doc"]

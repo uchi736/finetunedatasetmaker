@@ -133,7 +133,7 @@ def test_cli_paths_select():
         src.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in C), encoding="utf-8")
         (work / "entities.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ENTS), encoding="utf-8")
         np.save(work / "emb.npy", emb(len(C)))
-        (d / "held.txt").write_text("SDB-C003\n")
+        (d / "held.txt").write_text("SDB-C003\n", encoding="utf-8-sig")
         py = sys.executable
         subprocess.run([py, str(HERE / "sog_graph.py"), "paths", "--src", str(src), "--work", str(work), "--docs-exclude", str(d / "held.txt")],
                        check=True, capture_output=True)

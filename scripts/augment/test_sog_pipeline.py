@@ -484,6 +484,68 @@ def test_endpoint_failures():
             assert P.main(args) == 1 and "other" in P.read_json(s.run / "state.json")["error"]
 
 
+def test_endpoint_and_request_settings():
+    with Space() as s, Fake() as a, Fake() as b:
+        assert s.go("links")[0] == 0
+        for key in ("model", "temperature", "messages", "max_tokens"):
+            code, st = s.go("trial", a.url, extra_body=json.dumps({key: "other"}))
+            assert code == 1 and key in st["error"] and not a.calls
+        assert s.go("trial", a.url, n=3)[0] == 0
+        settings = s.gen() / "settings.json"
+        before = settings.read_bytes()
+        code, st = s.go("generate", b.url)
+        assert code == 1 and "エンドポイント" in st["error"] and not b.calls
+        assert settings.read_bytes() == before and len(s.keys()) == 3
+        assert s.go("generate", a.url + "/")[0] == 0 and len(s.keys()) == 12
+        assert sum(a.calls.values()) == 12
+
+
+def test_selection_integrity():
+    with Space() as s, Fake() as f:
+        assert s.go("links")[0] == s.go("trial", f.url, n=1)[0] == 0
+        path = s.run / "graph" / P.SELECTED
+        lines = path.read_bytes().splitlines(keepends=True)
+        selected = next(line for line in lines if P.key_of(json.loads(line)) in s.keys())
+        invalid = json.loads(lines[0])
+        invalid["chunks"][0] = -1
+        cases = (selected, lines[0] + b"".join(lines[:-1]), b"".join(lines[::-1]),
+                 json.dumps(invalid).encode() + b"\n" + b"".join(lines[1:]), b"".join(lines)[:-3])
+        for data in cases:
+            path.write_bytes(data)
+            for action, url, kw in (("generate", f.url, {}), ("export", None, dict(name="bad", gen=s.gen().name))):
+                code, st = s.go(action, url, **kw)
+                assert code == 1 and "チャンクペア" in st["error"], st
+            assert path.read_bytes() == data and sum(f.calls.values()) == 1
+            assert not (s.data / "CPT").exists()
+        # 旧版のファイルでも欠損を検出し、元通りなら再出力できる。
+        links = P.read_json(s.run / "links.json")
+        links.pop("selected_sha256")
+        P.write_json(s.run / "links.json", links)
+        path.write_bytes(selected)
+        assert s.go("export", name="bad", gen=s.gen().name)[0] == 1
+        path.write_bytes(b"".join(lines))
+        assert s.go("export", name="good", gen=s.gen().name)[0] == 0
+
+
+def test_corrupt_history_is_not_exported():
+    with Space() as s, Fake() as f:
+        assert s.go("links")[0] == s.go("trial", f.url, n=1)[0] == 0
+        path = s.gen() / "texts.jsonl"
+        row = json.loads(path.read_bytes())
+        for change in ({"model": "other"}, {"docs": ["other"]}, {"src_idxs": [0, 0]}, {}):
+            broken = json.dumps({**row, **change}) + "\n"
+            path.write_text(broken if change else broken * 2)
+            assert s.go("export", name="bad", gen=s.gen().name)[0] == 1
+            assert s.go("generate", f.url)[0] == 1
+            assert sum(f.calls.values()) == 1 and not (s.data / "CPT").exists()
+        # 改行のない完全な最終行は出力時に変更せず、再開時にも二重生成しない。
+        data = json.dumps(row).encode()
+        path.write_bytes(data)
+        assert s.go("export", name="ok", gen=s.gen().name)[0] == 0 and path.read_bytes() == data
+        assert s.go("generate", f.url)[0] == 0
+        assert len(set(s.keys())) == sum(f.calls.values()) == 12
+
+
 def test_guards_on_state():
     with Space() as s, Fake() as f:
         assert "先に参照関係" in s.go("generate", f.url)[1]["error"]

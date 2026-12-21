@@ -50,6 +50,11 @@ from pathlib import Path
 
 import numpy as np
 
+if __package__:
+    from .sog_options import parse_extra_body
+else:
+    from sog_options import parse_extra_body
+
 
 # ---------------------------------------------------------------- 共通
 def read_jsonl(p: Path) -> list[dict]:
@@ -63,8 +68,16 @@ def load_chunks(src: str) -> list[dict]:
     return read_jsonl(Path(src))
 
 
-def excluded_docs(path: str) -> set[str]:
-    return set(open(path, encoding="utf-8").read().split()) if path else set()
+def excluded_docs(path: str, corpus: list[dict] | None = None) -> set[str]:
+    if not path:
+        return set()
+    with open(path, encoding="utf-8-sig") as fh:
+        names = {line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")}
+    if not names:
+        raise SystemExit(f"評価用の除外一覧 {path} に文書 ID がありません。")
+    # 文書名に空白を含む1行1文書の形式と、従来の空白区切りの ID 一覧に対応する。
+    known = {c.get("doc") for c in corpus or ()}
+    return {doc for name in names for doc in ([name] if name in known else name.split())}
 
 
 def eligible(C: list[dict], excl: set[str], min_chars: int = 0) -> list[int]:
@@ -150,10 +163,13 @@ def cmd_extract(a):
     work = Path(a.work); work.mkdir(parents=True, exist_ok=True)
     out = work / "entities.jsonl"
     done = {r["idx"] for r in read_jsonl(out)}
-    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude)) if i not in done]
+    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude, C)) if i not in done]
     if a.limit:
         idxs = idxs[: a.limit]
-    extra = json.loads(a.extra_body) if a.extra_body else {}
+    try:
+        extra = parse_extra_body(a.extra_body)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     url = a.endpoint.rstrip("/") + "/chat/completions"
     print(f"抽出の対象 {len(idxs):,} チャンク (済み {len(done):,})  窓口 {url}  モデル {a.model}", flush=True)
 
@@ -193,7 +209,7 @@ def cmd_extract_make(a):
     C = load_chunks(a.src)
     work = Path(a.work); (work / "extract_jobs").mkdir(parents=True, exist_ok=True)
     done = {r["idx"] for r in read_jsonl(work / "entities.jsonl")}
-    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude)) if i not in done]
+    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude, C)) if i not in done]
     head = EXTRACT_PROMPT.split("\n# 文章:")[0].replace("{k}", str(a.max_entities))
     start = len(list((work / "extract_jobs").glob("ext_*.md")))
     n = 0
@@ -447,7 +463,7 @@ def ref_paths(G: "Graph", S: np.ndarray, pat: re.Pattern, depth: int, width: int
 def cmd_paths(a):
     C = load_chunks(a.src)
     work = Path(a.work)
-    allowed = set(eligible(C, excluded_docs(a.docs_exclude), a.min_chars))
+    allowed = set(eligible(C, excluded_docs(a.docs_exclude, C), a.min_chars))
     ent_recs = read_jsonl(work / "entities.jsonl")
     alias = json.load(open(a.alias, encoding="utf-8")) if a.alias else {}
     alias = {norm_entity(k): norm_entity(v) for k, v in alias.items()}

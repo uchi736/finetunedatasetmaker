@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_spa as R  # noqa: E402
 import sog_agent_jobs as J  # noqa: E402
+from sog_options import parse_extra_body  # noqa: E402
 
 
 def call(url: str, body: dict, timeout: int) -> tuple[str, str]:
@@ -46,6 +47,10 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=8000, help="思考の分を含む。3000 では 4 本中 4 本が切れた (12/18、Qwen4 思考 low)"); ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--concurrency", type=int, default=4); ap.add_argument("--max-rejects", type=int, default=2)
     a = ap.parse_args()
+    try:
+        extra = parse_extra_body(a.extra_body)
+    except ValueError as e:
+        ap.error(str(e))
     C = [json.loads(l) for l in open(a.src, encoding="utf-8") if l.strip()]
     paths = J.load_selected(Path(a.graph), a.selected, a.subsets)
     if a.limit:
@@ -57,7 +62,6 @@ def main():
     for r in J.read_jsonl(rej):
         n_rej[r["key"]] = n_rej.get(r["key"], 0) + 1
     todo = [p for p in paths if f"{p['pid']}|{p['type']}" not in done and n_rej.get(f"{p['pid']}|{p['type']}", 0) < a.max_rejects]
-    extra = json.loads(a.extra_body) if a.extra_body else {}
     url = a.endpoint.rstrip("/") + "/chat/completions"
     print(f"対象 {len(todo):,} 本 (済み {len(done):,})  窓口 {url}  モデル {a.model}", flush=True)
 

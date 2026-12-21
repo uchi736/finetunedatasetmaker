@@ -201,8 +201,14 @@ def select(cfg: dict, counter: Counter_, allow_short: bool, verbose: bool = True
     excl = set()
     for f in cfg.get("exclude_docs_files", []) or []:
         fp = ROOT / f
-        if fp.exists():
-            excl |= {l.strip() for l in open(fp, encoding="utf-8") if l.strip() and not l.startswith("#")}
+        try:
+            with fp.open(encoding="utf-8-sig") as fh:
+                ids = {line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")}
+        except (OSError, UnicodeError) as exc:
+            raise SystemExit(f"指定された評価用の除外一覧 {fp} を読み込めません。{exc}") from None
+        if not ids:
+            raise SystemExit(f"評価用の除外一覧 {fp} に文書 ID がありません。")
+        excl.update(ids)
     excl |= set(cfg.get("exclude_docs", []) or [])
 
     layers, missing = {}, []
