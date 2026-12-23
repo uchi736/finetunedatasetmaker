@@ -198,6 +198,9 @@ def test_holdout_file_required(d: Path):
             held.write_bytes(data)
         p = run(BUILD, "build", "--config", str(d / "cfg.yaml"), "--out", str(out), "--allow-short", ok=False)
         assert p.returncode and "holdout.txt" in p.stderr and not out.exists(), (data, p.stderr)
+        p = run(BUILD, "plan", "--config", str(d / "cfg.yaml"), "--json", str(d / "plan.json"))      # 計画は警告を出して続ける
+        warn = json.load(open(d / "plan.json"))["info"]["holdout_warnings"]
+        assert len(warn) == 1 and "holdout.txt" in warn[0] and "除外せずに計算した" in p.stdout, (data, p.stdout)
 
 
 def test_multi_doc_holdout(d: Path):

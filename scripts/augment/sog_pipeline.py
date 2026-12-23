@@ -93,26 +93,40 @@ def read_json(path: Path) -> dict:
 
 
 def read_lines(path: Path, *, resume: bool = False) -> list[dict]:
-    """通常は読み取りのみ。追記を再開するときだけ、強制終了で書きかけになった末尾を修復する。"""
+    """追記で書く JSONL を読む。改行の無い最後の行は、JSON として読めれば 1 件とし、読めなければ書きかけとして読まない
+    (学習コンソールの read_rows と同じ扱い)。ファイルを変えるのは追記を再開するとき (resume) だけで、書きかけの行を
+    取り除き、改行だけを欠く完全な行には改行を足す。途中の行が読めないときは止める (強制終了では起きない形の破損)。"""
     path = Path(path)
     if not path.exists():
         return []
     data = path.read_bytes()
-    if resume and data and not data.endswith(b"\n"):
+    if data and not data.endswith(b"\n"):
         start = data.rfind(b"\n") + 1
         try:
             json.loads(data[start:])
-        except ValueError:
-            os.truncate(path, start)
+        except ValueError:                      # 書きかけ
+            if resume:
+                os.truncate(path, start)
             data = data[:start]
-        else:
-            # 改行だけを欠く完全なレコードは残す。
-            with path.open("ab") as fh:
-                fh.write(b"\n")
-    try:
-        return [json.loads(x) for x in data.splitlines() if x.strip()]
-    except ValueError:
-        raise JobError(f"{path.name} の JSON が不完全である。生成履歴を確認する。") from None
+        else:                                   # 改行だけを欠く完全な行
+            if resume:
+                with path.open("ab") as fh:
+                    fh.write(b"\n")
+    rows = []
+    for n, line in enumerate(data.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            raise JobError(f"{path.name} の {n} 行目を JSON として読み込めない。この行を削除してから再度実行する。"
+                           "削除した行のチャンクペアは、次の生成の対象になる。") from None
+    return rows
+
+
+def has_history(gen: Path) -> bool:
+    """採否の記録が 1 行でも書かれているか (書きかけの行を含む)。"""
+    return any((gen / n).is_file() and (gen / n).stat().st_size for n in ("texts.jsonl", "texts.jsonl.rejected"))
 
 
 class Job:
@@ -282,9 +296,9 @@ def load_run(run: Path) -> tuple[dict, list[dict], list[dict]]:
         sel = [json.loads(line) for line in raw.splitlines() if line.strip()]
         keys = {key_of(p) for p in sel}
     except (OSError, ValueError, KeyError, TypeError):
-        raise JobError("チャンクペアの選定ファイルを読み込めない。新規作成から抽出し直す。") from None
+        raise JobError("チャンクペアの選定ファイルを読み込めない。「新規作成」から参照関係の抽出を再度実行する。") from None
     if len(sel) != links["pairs"] or len(keys) != len(sel):
-        raise JobError("選定したチャンクペアの件数が一致しないか、キーが重複している。新規作成から抽出し直す。")
+        raise JobError("選定したチャンクペアの件数が一致しないか、キーが重複している。「新規作成」から参照関係の抽出を再度実行する。")
     if not sel:
         raise JobError("生成の対象となるチャンクペアがない。コーパスに、別の文書への参照が見つからなかった。")
     # 修正前に抽出した組でも、除外文書を生成・出力に渡さない。
@@ -294,14 +308,14 @@ def load_run(run: Path) -> tuple[dict, list[dict], list[dict]]:
         indices = p.get("chunks")
         if (not isinstance(indices, list) or len(indices) != 2
                 or any(type(i) is not int or i < 0 or i >= len(C) for i in indices)):
-            raise JobError("選定したチャンクペアの行番号が不正である。新規作成から抽出し直す。")
+            raise JobError("選定したチャンクペアの行番号が不正である。「新規作成」から参照関係の抽出を再度実行する。")
         docs = [C[i]["doc"] for i in indices]
         if held.intersection(docs):
-            raise JobError("チャンクペアに評価用の除外文書が含まれている。新規作成から参照関係を抽出し直す。")
+            raise JobError("チャンクペアに評価用の除外文書が含まれている。「新規作成」から参照関係の抽出を再度実行する。")
         if p.get("docs") != docs:
-            raise JobError("選定したチャンクペアと原文の文書 ID が一致しない。新規作成から抽出し直す。")
+            raise JobError("選定したチャンクペアと原文の文書 ID が一致しない。「新規作成」から参照関係の抽出を再度実行する。")
     if "selected_sha256" in links and hashlib.sha256(raw).hexdigest() != links["selected_sha256"]:
-        raise JobError("抽出後にチャンクペアの選定ファイルが変更された。新規作成から抽出し直す。")
+        raise JobError("抽出後にチャンクペアの選定ファイルが変更された。「新規作成」から参照関係の抽出を再度実行する。")
     return links, C, sel
 
 
@@ -355,7 +369,7 @@ def checked_history(gen: Path, sel: list[dict], model: str, *, resume: bool = Fa
     for row in ok + ng:
         pair = pairs.get(row.get("key"))
         if pair is None or pair["chunks"] != row.get("src_idxs"):
-            raise JobError("生成文と参照元のチャンクペアが一致しない。参照関係の抽出からやり直す。")
+            raise JobError("生成文と参照元のチャンクペアが一致しない。「新規作成」から参照関係の抽出を再度実行する。")
     for row in ok:
         if row.get("model") != model or row.get("docs") != pairs[row["key"]]["docs"]:
             raise JobError("採用した生成文のモデル名または文書 ID が記録と一致しない。生成結果を確認する。")
@@ -384,13 +398,16 @@ def do_write(job: Job, a, trial: bool) -> None:
     links, C, sel = load_run(job.run)
     s = settings_of(a)
     gen = job.run / "gen" / slug(s)
-    # 既存の生成結果を同じ名前で再開できるよう、保存先の命名規則は維持する。
-    if gen.exists() and any(gen.iterdir()):
+    # 既存の生成結果を同じ名前で再開できるよう、保存先の命名規則は維持する。採否の記録が無ければ、エンドポイントを変えてもよい。
+    if has_history(gen):
         previous = read_json(gen / "settings.json")
+        if not previous:
+            raise JobError("既存の生成結果に、生成条件の記録 (settings.json) がない。「新規作成」から開始する。")
         if (previous.get("endpoint") or "").rstrip("/") != a.endpoint.rstrip("/"):
-            raise JobError("既存の生成結果と LLM エンドポイントが異なる。接続先を戻すか、新規作成から開始する。")
+            raise JobError(f"既存の生成結果と LLM エンドポイントが異なる。LLM エンドポイントを生成時の {previous.get('endpoint') or '(記録なし)'} "
+                           "に変更するか、「新規作成」から開始する。")
         if any(previous.get(k) != v for k, v in s.items()):
-            raise JobError("既存の生成結果と生成条件が異なる。新規作成から開始する。")
+            raise JobError("既存の生成結果と生成条件が異なる。「新規作成」から開始する。")
     ok, ng = checked_history(gen, sel, s["model"], resume=True)
     done = {r["key"] for r in ok}
     tries = collections.Counter(r["key"] for r in ng)
@@ -498,7 +515,7 @@ def do_export(job: Job, a) -> None:
     try:
         validate_extra_body(settings.get("extra_body", {}))
     except ValueError as e:
-        raise JobError(f"保存した生成条件を確認する。{e}") from None
+        raise JobError(f"生成結果に記録された追加のリクエスト設定が、現行の検査を満たさない。{e}現行版で再度生成する。") from None
     rows, _ = checked_history(gen, sel, settings["model"])
     if not rows:
         raise JobError("採用した生成文がない。")
@@ -509,7 +526,7 @@ def do_export(job: Job, a) -> None:
             i > 0 and C[i].get("part") and C[i - 1]["doc"] != C[i]["doc"]
             and C[i - 1].get("section") == C[i].get("section") for i in indices
         ):
-            raise JobError("旧版の生成時に別文書の本文が含まれた可能性がある。現行版で生成し直す。")
+            raise JobError("旧版の生成時に別文書の本文が含まれた可能性がある。現行版で再度生成する。")
     out.parent.mkdir(parents=True, exist_ok=True)
     total, texts = summarize(gen, len(sel)), "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     meta = {"name": a.name, "created": dt.datetime.now().isoformat(timespec="seconds"), "method": "SoG (文書間の参照関係、1 ホップ、CoT)",

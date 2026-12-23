@@ -195,19 +195,25 @@ def resolve_budgets(cfg: dict, orig_tokens: dict[str, int]) -> dict[str, int]:
     return out
 
 
-def select(cfg: dict, counter: Counter_, allow_short: bool, verbose: bool = True):
+def select(cfg: dict, counter: Counter_, allow_short: bool, verbose: bool = True, strict_holdout: bool = True):
+    """strict_holdout: 除外一覧を読めないときに止める (build)。plan は警告を残して、除外なしで量を計算する
+    (data/ は管理対象外なので、取り出した直後のリポジトリにも原文が無い状態での計画を許す)。"""
     seed = int(cfg.get("seed", 42))
     min_chars = int(cfg.get("min_chars", 60))
-    excl = set()
+    excl, holdout_warnings = set(), []
     for f in cfg.get("exclude_docs_files", []) or []:
         fp = ROOT / f
         try:
             with fp.open(encoding="utf-8-sig") as fh:
                 ids = {line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")}
         except (OSError, UnicodeError) as exc:
-            raise SystemExit(f"指定された評価用の除外一覧 {fp} を読み込めません。{exc}") from None
-        if not ids:
-            raise SystemExit(f"評価用の除外一覧 {fp} に文書 ID がありません。")
+            ids, problem = set(), f"指定された評価用の除外一覧 {fp} を読み込めません。{exc}"
+        else:
+            problem = "" if ids else f"評価用の除外一覧 {fp} に文書 ID がありません。"
+        if problem:
+            if strict_holdout:
+                raise SystemExit(problem)
+            holdout_warnings.append(problem)
         excl.update(ids)
     excl |= set(cfg.get("exclude_docs", []) or [])
 
@@ -275,7 +281,8 @@ def select(cfg: dict, counter: Counter_, allow_short: bool, verbose: bool = True
             short.append(name)
         selected[name] = chosen_o + chosen_a
     info = dict(budgets=budgets, missing_inputs=missing, short_layers=short, tokenizer=counter.mode,
-                total_target=int(cfg["total_tokens"]), total_used=sum(v["used"] for v in report.values()))
+                total_target=int(cfg["total_tokens"]), total_used=sum(v["used"] for v in report.values()),
+                holdout_warnings=holdout_warnings)
     if short and not allow_short and verbose is not None:
         info["blocked"] = True
     return selected, report, info
@@ -369,11 +376,13 @@ def print_report(report: dict, info: dict):
           f"{fmt(info['total_target'] - info['total_used']):>12}")
     for layer, p in info["missing_inputs"]:
         print(f"  ! 入力が見つからない ({layer}): {p}")
+    for w in info.get("holdout_warnings", []):
+        print(f"  ! {w} 評価用の文書を除外せずに計算した (build は止まる)")
 
 
 def cmd_plan(a):
     cfg = yaml.safe_load(open(a.config, encoding="utf-8"))
-    _, report, info = select(cfg, Counter_(cfg.get("tokenizer")), allow_short=True)
+    _, report, info = select(cfg, Counter_(cfg.get("tokenizer")), allow_short=True, strict_holdout=False)
     print_report(report, info)
     if a.json:
         json.dump({"report": report, "info": info}, open(a.json, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

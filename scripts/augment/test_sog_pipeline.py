@@ -487,14 +487,17 @@ def test_endpoint_failures():
 def test_endpoint_and_request_settings():
     with Space() as s, Fake() as a, Fake() as b:
         assert s.go("links")[0] == 0
-        for key in ("model", "temperature", "messages", "max_tokens"):
+        for key in ("model", "temperature", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stop", "response_format"):
             code, st = s.go("trial", a.url, extra_body=json.dumps({key: "other"}))
-            assert code == 1 and key in st["error"] and not a.calls
+            assert code == 1 and key in st["error"] and "指定できない項目" in st["error"] and not a.calls, st
+        for raw in ("[1]", "{"):
+            code, st = s.go("trial", a.url, extra_body=raw)
+            assert code == 1 and "JSON のオブジェクト" in st["error"] and not a.calls, st
         assert s.go("trial", a.url, n=3)[0] == 0
         settings = s.gen() / "settings.json"
         before = settings.read_bytes()
         code, st = s.go("generate", b.url)
-        assert code == 1 and "エンドポイント" in st["error"] and not b.calls
+        assert code == 1 and "LLM エンドポイントが異なる" in st["error"] and a.url in st["error"] and "接続先" not in st["error"] and not b.calls, st
         assert settings.read_bytes() == before and len(s.keys()) == 3
         assert s.go("generate", a.url + "/")[0] == 0 and len(s.keys()) == 12
         assert sum(a.calls.values()) == 12
@@ -532,11 +535,14 @@ def test_corrupt_history_is_not_exported():
         assert s.go("links")[0] == s.go("trial", f.url, n=1)[0] == 0
         path = s.gen() / "texts.jsonl"
         row = json.loads(path.read_bytes())
-        for change in ({"model": "other"}, {"docs": ["other"]}, {"src_idxs": [0, 0]}, {}):
+        cases = (({"model": "other"}, "モデル名または文書 ID"), ({"docs": ["other"]}, "モデル名または文書 ID"),
+                 ({"src_idxs": [0, 0]}, "チャンクペアが一致しない"), ({}, "キーが重複"))
+        for change, why in cases:
             broken = json.dumps({**row, **change}) + "\n"
             path.write_text(broken if change else broken * 2)
-            assert s.go("export", name="bad", gen=s.gen().name)[0] == 1
-            assert s.go("generate", f.url)[0] == 1
+            for action, url, kw in (("export", None, dict(name="bad", gen=s.gen().name)), ("generate", f.url, {})):
+                code, st = s.go(action, url, **kw)
+                assert code == 1 and st["phase"] == "failed" and why in st["error"], (change, action, st)
             assert sum(f.calls.values()) == 1 and not (s.data / "CPT").exists()
         # 改行のない完全な最終行は出力時に変更せず、再開時にも二重生成しない。
         data = json.dumps(row).encode()
@@ -544,6 +550,48 @@ def test_corrupt_history_is_not_exported():
         assert s.go("export", name="ok", gen=s.gen().name)[0] == 0 and path.read_bytes() == data
         assert s.go("generate", f.url)[0] == 0
         assert len(set(s.keys())) == sum(f.calls.values()) == 12
+
+
+def test_partial_tail_is_exported_without_change():
+    """強制終了で末尾が書きかけでも、出力はファイルを変えずに書けた分を出す。途中の行が壊れていれば止める。"""
+    with Space() as s, Fake() as f:
+        assert s.go("links")[0] == s.go("trial", f.url, n=3)[0] == 0
+        acc, rej = s.gen() / "texts.jsonl", s.gen() / "texts.jsonl.rejected"
+        with open(acc, "a", encoding="utf-8") as fh:
+            fh.write('{"key": "h1_ref-0000')
+        with open(rej, "a", encoding="utf-8") as fh:
+            fh.write('{"key": "h1_ref-0001|cot", "reason": "短')
+        before = acc.read_bytes(), rej.read_bytes()
+        code, st = s.go("export", name="tail", gen=s.gen().name)
+        assert code == 0 and st["phase"] == "done", st
+        assert (acc.read_bytes(), rej.read_bytes()) == before                             # 出力では変えない
+        assert len(open(s.data / "CPT/tail.jsonl", encoding="utf-8").readlines()) == 3
+        assert P.read_json(s.gen() / "summary.json")["accepted"] == 3
+        assert s.go("generate", f.url)[0] == 0                                            # 再開で末尾を直して続ける
+        assert len(s.keys()) == len(set(s.keys())) == 12 and rej.read_bytes() == b""          # 書きかけだけの記録は空に戻る
+        lines = acc.read_bytes().splitlines(keepends=True)
+        for name in ("texts.jsonl", "texts.jsonl.rejected"):                              # 途中の行の破損は、どちらの記録でも止める
+            p = s.gen() / name
+            keep = p.read_bytes()
+            p.write_bytes(b"".join(lines[:2]) + b'{"key": "broken\n' + b"".join(lines[2:]))
+            for action, url, kw in (("export", None, dict(name="mid", gen=s.gen().name)), ("generate", f.url, {})):
+                code, st = s.go(action, url, **kw)
+                assert code == 1 and f"{name} の 3 行目" in st["error"] and "削除" in st["error"], (name, action, st)
+            assert not (s.data / "CPT/mid.jsonl").exists()
+            p.write_bytes(keep)
+
+
+def test_endpoint_change_without_history():
+    """採否の記録が無い結果は、エンドポイントを変えて生成できる。記録があるのに settings.json が無ければ止める。"""
+    with Space() as s, Fake(lambda d, n: "500") as down, Fake() as up:
+        assert s.go("links")[0] == 0
+        code, st = s.go("trial", down.url, n=1)
+        assert code == 1 and (s.gen() / "settings.json").is_file() and not P.has_history(s.gen()), st
+        code, st = s.go("trial", up.url, n=2)
+        assert code == 0 and len(s.keys()) == 2 and P.read_json(s.gen() / "settings.json")["endpoint"] == up.url, st
+        (s.gen() / "settings.json").unlink()
+        code, st = s.go("generate", up.url)
+        assert code == 1 and "settings.json" in st["error"] and "「新規作成」" in st["error"], st
 
 
 def test_guards_on_state():
