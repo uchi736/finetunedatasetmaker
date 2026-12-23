@@ -75,18 +75,15 @@ def make_jobs(chunks: list[dict], args) -> list[dict]:
         for k in keys:
             i, t, s = k.split("|")
             jobs.append({"key": k, "idx": int(i), "tpl": t, "sample": int(s)})
+        if args.docs_exclude:                    # 抜き取りの鍵でも、評価用の除外文書のチャンクは送らない
+            held = R.excluded_docs(chunks, args.docs_exclude)
+            n0 = len(jobs)
+            jobs = [j for j in jobs if chunks[j["idx"]].get("doc") not in held]
+            print(f"評価用の除外文書のチャンクを外した: {n0 - len(jobs):,} 件", flush=True)
         return jobs
-    docs = ""
-    if args.docs_exclude:
-        held = set(open(args.docs_exclude, encoding="utf-8").read().split())
-        seen = []
-        for c in chunks:
-            d = c.get("doc")
-            if d and d not in held and d not in seen:
-                seen.append(d)
-        docs = ",".join(seen)
-    ns = argparse.Namespace(include_heldout=True, heldout=None, docs=docs, idx="", min_chars=args.min_chars,
-                            include_tables=args.include_tables, limit=args.limit)
+    # 除外は select_chunks で文書ごとに直接行う (除外後の文書の一覧を渡すと、一覧が空のとき全文書が対象になった)
+    ns = argparse.Namespace(include_heldout=True, heldout=None, docs="", docs_exclude=args.docs_exclude, idx="",
+                            min_chars=args.min_chars, include_tables=args.include_tables, limit=args.limit)
     keep, skipped = R.select_chunks(chunks, ns)
     names = [t for t, _ in R.TEMPLATES]
     if args.templates:
@@ -249,7 +246,7 @@ def main():
     ap.add_argument("--samples", type=int, default=1, help="本数の番号を sample-from から samples-1 まで作る")
     ap.add_argument("--sample-from", type=int, default=0)
     ap.add_argument("--templates", default="")
-    ap.add_argument("--docs-exclude", default="", help="取り置きの文書の一覧 (holdout_docs.txt)")
+    ap.add_argument("--docs-exclude", default="", help="評価用の除外文書の一覧 (holdout_docs.txt。1 行に 1 文書)。その文書のチャンクは送らない")
     ap.add_argument("--include-tables", action="store_true")
     ap.add_argument("--min-chars", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
@@ -263,12 +260,14 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="件数と費用の見込みを出すだけ")
     ap.add_argument("--no-wait", action="store_true", help="投入だけして終わる (結果は次の起動で回収)")
     a = ap.parse_args()
+    R.load_env()                             # 鍵 (ANTHROPIC_API_KEY) を .env に書いた場合のため (run_spa は import では読まない)
 
-    chunks = [json.loads(l) for l in open(a.src, encoding="utf-8") if l.strip()]
+    chunks = R.load_chunks(a.src)
+    wanted = make_jobs(chunks, a)            # 対象の誤り (除外一覧など) は、API を使う前に止める
     run = Runner(a, chunks)
     if not a.dry_run:
         run.drain()                          # 前回の残りを先に回収する
-    jobs = [j for j in make_jobs(chunks, a) if j["key"] not in run.done_keys()]
+    jobs = [j for j in wanted if j["key"] not in run.done_keys()]
     pending = {k for r in run.open_batches() for k in r["keys"]}
     jobs = [j for j in jobs if j["key"] not in pending]
     spent = run.spent()

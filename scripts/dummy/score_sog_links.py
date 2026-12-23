@@ -24,7 +24,8 @@ def main():
     ap.add_argument("--data", default=str(ROOT / "data/dummy_main_v3"))
     a = ap.parse_args()
     D = Path(a.data)
-    C, held = L.load_corpus(D / "corpus_md_fig.jsonl"), L.load_holdout(D / "holdout_docs.txt")
+    C = L.load_corpus(D / "corpus_md_fig.jsonl")
+    held = L.load_holdout(D / "holdout_docs.txt", {c["doc"] for c in C})   # 空白を含む文書 ID も 1 文書として読む
     doc_pairs, gold, _ = K.load_links(D)
     docs = {c["doc"] for c in C} - held
     gold = {p for p in gold if all(d in docs for d, _ in p)}

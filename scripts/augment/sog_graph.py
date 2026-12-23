@@ -51,8 +51,10 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
+    from . import holdout as H
     from .sog_options import parse_extra_body
 else:
+    import holdout as H
     from sog_options import parse_extra_body
 
 
@@ -68,16 +70,36 @@ def load_chunks(src: str) -> list[dict]:
     return read_jsonl(Path(src))
 
 
-def excluded_docs(path: str, corpus: list[dict] | None = None) -> set[str]:
+def excluded_docs(path: str, corpus: list[dict]) -> set[str]:
+    """評価用の除外一覧 (--docs-exclude) を読み、除外する文書 ID の集合を返す。パスが空なら空の集合。
+    読み方は組み立てと SoG の画面と同じ holdout.read_doc_list に従う (BOM、# の注記、空白・「,」・「、」の区切り)。
+    文書名に空白を含むコーパスのため、行全体がコーパスの文書 ID と一致する行は区切らずに 1 文書とする。そのため corpus
+    (コーパスのチャンク) は必須である。一覧の ID をコーパスの文書と照らし、1 つも一致しなければ止め、一部が一致しなければ
+    警告して続ける。"""
+    if corpus is None:
+        raise TypeError("excluded_docs には、コーパスのチャンク (corpus) を渡す。")
     if not path:
         return set()
-    with open(path, encoding="utf-8-sig") as fh:
-        names = {line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")}
-    if not names:
-        raise SystemExit(f"評価用の除外一覧 {path} に文書 ID がありません。")
-    # 文書名に空白を含む1行1文書の形式と、従来の空白区切りの ID 一覧に対応する。
-    known = {c.get("doc") for c in corpus or ()}
-    return {doc for name in names for doc in ([name] if name in known else name.split())}
+    known = {c.get("doc") for c in corpus if c.get("doc")}
+    try:
+        ids = H.read_doc_list(path, known)
+    except UnicodeDecodeError:
+        raise SystemExit(f"評価用の除外一覧 {path} を UTF-8 として読み込めない。UTF-8 で保存する。") from None
+    except OSError as e:
+        raise SystemExit(f"評価用の除外一覧 {path} を読み込めない ({e.strerror or type(e).__name__})。") from None
+    if not ids:
+        raise SystemExit(f"評価用の除外一覧 {path} に文書 ID がない。")
+    held, unknown = H.match_docs(ids, known)
+    if not held:
+        example = next((c["doc"] for c in corpus if c.get("doc")), "")
+        raise SystemExit(f"評価用の除外一覧 {path} に、コーパスの文書と一致するものがない。1 行に 1 文書とし、"
+                         f"コーパスの doc の値を記載する (例: {example})。")
+    if unknown:
+        print(f"注意: 評価用の除外一覧のうち {len(unknown)} 件がコーパスの文書と一致しない (除外されない): "
+              f"{'、'.join(unknown[:5])}{' ほか' if len(unknown) > 5 else ''}", file=sys.stderr, flush=True)
+    if not known - held:
+        raise SystemExit("評価用の文書を除外すると、対象の文書がなくなる。")
+    return held
 
 
 def eligible(C: list[dict], excl: set[str], min_chars: int = 0) -> list[int]:
@@ -160,10 +182,11 @@ def keep_in_text(ents: list[str], text: str, max_len: int = 40) -> tuple[list[st
 
 def cmd_extract(a):
     C = load_chunks(a.src)
+    excl = excluded_docs(a.docs_exclude, C)                # 除外一覧の誤りは、書き出しの前に止める
     work = Path(a.work); work.mkdir(parents=True, exist_ok=True)
     out = work / "entities.jsonl"
     done = {r["idx"] for r in read_jsonl(out)}
-    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude, C)) if i not in done]
+    idxs = [i for i in eligible(C, excl) if i not in done]
     if a.limit:
         idxs = idxs[: a.limit]
     try:
@@ -207,9 +230,10 @@ def cmd_extract(a):
 def cmd_extract_make(a):
     """抽出をエージェントに書かせる仕事のファイルを作る。1 つの仕事に K チャンク。済んだチャンクは飛ばす。"""
     C = load_chunks(a.src)
+    excl = excluded_docs(a.docs_exclude, C)                # 除外一覧の誤りは、書き出しの前に止める
     work = Path(a.work); (work / "extract_jobs").mkdir(parents=True, exist_ok=True)
     done = {r["idx"] for r in read_jsonl(work / "entities.jsonl")}
-    idxs = [i for i in eligible(C, excluded_docs(a.docs_exclude, C)) if i not in done]
+    idxs = [i for i in eligible(C, excl) if i not in done]
     head = EXTRACT_PROMPT.split("\n# 文章:")[0].replace("{k}", str(a.max_entities))
     start = len(list((work / "extract_jobs").glob("ext_*.md")))
     n = 0

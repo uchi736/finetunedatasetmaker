@@ -34,6 +34,19 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 D = ROOT / "data" / "dummy_main_v3"
+sys.path.insert(0, str(ROOT / "scripts" / "augment"))
+import holdout as H  # noqa: E402
+
+
+def held_docs(path, C: list[dict]) -> set[str]:
+    """評価用に取り置く文書。除外一覧は組み立て・SoG と同じ holdout.read_doc_list で、コーパスの文書 ID を渡して読む
+    (空白や「,」を含む文書 ID も 1 文書として読む)。コーパスの文書と一致しない ID は除外されないので、注意を出す。"""
+    docs = {c["doc"] for c in C}
+    held, unknown = H.match_docs(H.read_doc_list(path, docs), docs)
+    if unknown:
+        print(f"注意: 評価用の除外一覧のうち {len(unknown)} 件がコーパスの文書と一致しない (除外されない): "
+              f"{'、'.join(unknown[:5])}{' ほか' if len(unknown) > 5 else ''}", file=sys.stderr, flush=True)
+    return held
 
 
 def load_links(root: Path):
@@ -119,7 +132,7 @@ def main():
     a = ap.parse_args()
     C = [json.loads(l) for l in open(a.src, encoding="utf-8")]
     work = Path(a.work)
-    held = set(open(D / "holdout_docs.txt").read().split())
+    held = held_docs(D / "holdout_docs.txt", C)
     ok = [i for i, c in enumerate(C) if c["doc"] not in held]
     doc_pairs, sec_set, by_type = load_links(D)
     docs_ok = {C[i]["doc"] for i in ok}

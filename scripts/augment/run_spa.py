@@ -12,7 +12,7 @@ SPA の中心的な知見は「量を増やすほど良くなる」なので、-
 第 1 版 (出力 spa.jsonl) からの変更点:
   - 文書名をプロンプトに渡し、合成文に文書名が無ければ 1 行目に補う
   - 問答を論文の QA-ct (理由・比較・仮定の問い) に差し替え (第 1 版は汎用の問答プロンプトの流用だった)
-  - 評価用に取り置いたチャンクを対象から外す (guards.heldout_indices)
+  - 評価用に取り置いたチャンクを対象から外す (2026-12-23 から holdout.overlap。下記)
   - 表のチャンクを対象から外す (--include-tables で戻せる)
   - 合成文の数値と条番号を原文と機械照合し、原文に無いものがあれば捨てる (--no-verify で止められる)
   - 2 本目以降は重点を置く部分を変える (同じプロンプトの繰り返しで似た文になるのを避ける)
@@ -23,6 +23,15 @@ SPA の中心的な知見は「量を増やすほど良くなる」なので、-
 実行の作り (第 1 版と同じ):
   - セマフォは個々の LLM 呼び出し単位、全件を 1 つの gather に流す
   - 1 件ごとに追記保存し、再開できる (key = チャンク番号|型|本数の番号)
+
+評価用のデータの除外 (2026-12-23):
+  - 評価用のチャンク (--heldout。既定は環境変数 CPT_HELDOUT、無ければ隣の llm-trainer の data/CPT/boiler_eval.jsonl) と
+    本文が重なるチャンクを外す。判定は holdout.overlap の既定 (チャンクの側の割合 0.5、続けて同じ部分 50 字、評価用の
+    チャンクの側の割合 0.3)。分割が違っても外れる (従来の guards.heldout_indices はチャンクの側の割合だけで、取りこぼした)
+  - 評価用のチャンクの一覧が無い・読めないときは止める。外さずに進めるときは --include-heldout を明示する
+  - --docs-exclude で評価用の除外文書の一覧 (holdout.read_doc_list の書き方) を渡すと、その文書のチャンクを外す。
+    一覧が読めない・コーパスの文書と 1 つも一致しない・除外すると対象の文書がなくなるときは止める
+  - .env は import では読まない (SoG の処理用コンテナが import するため)。鍵を使う main の中で読む
 
 使い方:
   python scripts/augment/run_spa.py --docs 03_boiler_kouzou --samples 3 --out /tmp/trial.jsonl   # 1 文書で試す
@@ -40,13 +49,11 @@ import sys
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 ROOT = Path(__file__).resolve().parents[2]
-load_dotenv(ROOT / ".env")
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guards  # noqa: E402
+import holdout as H  # noqa: E402
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -128,16 +135,89 @@ def build_prompt(tpl: str, chunks: list[dict], idx: int, sample: int) -> str:
                            focus_block=focus_block, text=chunk["text"])
 
 
+def load_env(path=None) -> None:
+    """API の鍵などを .env から環境変数に読み込む (既にある値は変えない)。鍵を使う処理の入口 (main) からだけ呼ぶ。
+    import では読まない: SoG の処理用コンテナが生成の指示文と検査のために import するので、要らない鍵を環境変数に入れない。"""
+    from dotenv import load_dotenv
+    load_dotenv(path or ROOT / ".env")
+
+
+def load_chunks(path) -> list[dict]:
+    """元のチャンクの jsonl。空行は飛ばす。"""
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(l) for l in fh if l.strip()]
+
+
+def excluded_docs(chunks: list[dict], path) -> set[str]:
+    """評価用の除外文書の一覧を読み、除外する文書 ID (コーパスにあるもの) の集合を返す。読み方は holdout.read_doc_list
+    (組み立て・SoG と同じ。BOM、# の注記、空白・「,」・「、」の区切り。行全体が文書 ID と一致する行は区切らない)。
+    一覧が読めない・ID が無い・コーパスの文書と 1 つも一致しない・除外すると対象の文書がなくなるときは止める
+    (従来は除外後の文書の一覧が空になると、絞り込みなし = 全文書として扱われた)。一部が一致しないときは警告して続ける。"""
+    known = {c.get("doc") for c in chunks if c.get("doc")}
+    try:
+        ids = H.read_doc_list(path, known)
+    except UnicodeDecodeError:
+        raise SystemExit(f"評価用の除外文書の一覧 {path} を UTF-8 として読み込めない。UTF-8 で保存する。") from None
+    except OSError as e:
+        raise SystemExit(f"評価用の除外文書の一覧 {path} を読み込めない ({e.strerror or type(e).__name__})。") from None
+    if not ids:
+        raise SystemExit(f"評価用の除外文書の一覧 {path} に文書 ID がない。")
+    held, unknown = H.match_docs(ids, known)
+    if not held:
+        example = next((c["doc"] for c in chunks if c.get("doc")), "")
+        raise SystemExit(f"評価用の除外文書の一覧 {path} に、コーパスの文書と一致するものがない。1 行に 1 文書とし、"
+                         f"コーパスの doc の値を記載する (例: {example})。")
+    if unknown:
+        print(f"注意: 評価用の除外文書のうち {len(unknown)} 件がコーパスの文書と一致しない (除外されない): "
+              f"{'、'.join(unknown[:5])}{' ほか' if len(unknown) > 5 else ''}", file=sys.stderr, flush=True)
+    if not known - held:
+        raise SystemExit("評価用の文書を除外すると、対象の文書がなくなる。")
+    return held
+
+
+def heldout_path(path=None) -> str:
+    """評価用のチャンクの一覧のパス。指定が無ければ環境変数 CPT_HELDOUT、それも無ければ guards.DEFAULT_HELDOUT。"""
+    return str(path or os.getenv("CPT_HELDOUT") or guards.DEFAULT_HELDOUT)
+
+
+def heldout_chunks(chunks: list[dict], path=None) -> dict[int, dict]:
+    """評価用のチャンクと本文が重なるチャンク {番号: 理由} (holdout.overlap の既定の判定)。
+    一覧が無い・読めないときは止める (従来の guards.heldout_indices は、ファイルが無いと黙って何も外さなかった)。"""
+    p = heldout_path(path)
+    try:
+        ev = H.load_eval_texts(p)
+    except OSError as e:
+        raise SystemExit(f"評価用のチャンクの一覧 {p} を読み込めない ({e.strerror or type(e).__name__})。--heldout で一覧を指定する。"
+                         "評価用のチャンクを外さずに進めるときは --include-heldout を付ける。") from None
+    except ValueError as e:
+        raise SystemExit(f"評価用のチャンクの一覧 {p} を読み込めない。{e}") from None
+    try:
+        hits = H.overlap(chunks, ev)
+    except ValueError as e:
+        raise SystemExit(f"評価用のチャンクの一覧 {p} と照らせない。{e}") from None
+    by = {k: sum(h["reason"] == k for h in hits.values()) for k in ("share", "span", "contain")}
+    print(f"評価用のチャンク {Path(p).name} ({len(ev):,} 件) と本文が重なるチャンク: {len(hits):,} "
+          f"(チャンクの側の割合 {by['share']}・続けて同じ部分 {by['span']}・評価用のチャンクの側の割合 {by['contain']})", flush=True)
+    return hits
+
+
 def select_chunks(chunks: list[dict], args) -> tuple[list[int], dict]:
-    """対象にするチャンクの番号と、外した数の内訳。"""
-    held = set() if args.include_heldout else guards.heldout_indices(chunks, args.heldout or None)
+    """対象にするチャンクの番号と、外した数の内訳。
+    評価用の除外文書 (args.docs_exclude。無ければ外さない) の文書のチャンクと、評価用のチャンク (args.heldout) と
+    本文が重なるチャンク (args.include_heldout なら外さない) を外す。"""
+    excl = excluded_docs(chunks, args.docs_exclude) if getattr(args, "docs_exclude", "") else set()
+    held = set() if args.include_heldout else set(heldout_chunks(chunks, args.heldout or None))
     docs = {d.strip() for d in args.docs.split(",") if d.strip()}
+    if args.docs.strip() and not docs:              # 「,」だけの指定を、絞り込みなし (全文書) として扱わない
+        raise SystemExit("対象の文書 (--docs) に文書 ID がない。")
     only = {int(x) for x in args.idx.split(",") if x.strip()}
-    keep, skipped = [], {"取り置き": 0, "表": 0, "附則": 0, "参考文献": 0, "対象外の文書": 0, "短い": 0}
+    keep, skipped = [], {"評価用の除外文書": 0, "取り置き": 0, "表": 0, "附則": 0, "参考文献": 0, "対象外の文書": 0, "短い": 0}
     for i, c in enumerate(chunks):
         reason = None if args.include_tables else guards.skip_reason(c)
         if (docs and c.get("doc") not in docs) or (only and i not in only):
             skipped["対象外の文書"] += 1
+        elif c.get("doc") in excl:
+            skipped["評価用の除外文書"] += 1
         elif i in held:
             skipped["取り置き"] += 1
         elif args.min_chars and len(c.get("text", "").split("\n", 1)[-1]) < args.min_chars:
@@ -157,7 +237,7 @@ async def main_async(args):
     out_path = Path(args.out) if args.out else OUT
     src = Path(args.src) if args.src else SRC
     print(f"元のコーパス: {src.name}", flush=True)
-    chunks = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()]
+    chunks = load_chunks(src)
     keep, skipped = select_chunks(chunks, args)
     names = [t for t, _ in TEMPLATES]
     if args.templates:
@@ -309,15 +389,18 @@ async def main_async(args):
 
 
 def main():
+    load_env()                    # 生成の窓口と鍵 (llm_factory)、並列数の既定 (LLM_MAX_CONCURRENT) を .env から読む
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", type=int, default=1, help="1 つの型あたりの本数 (2 本目以降は重点を変える)")
     ap.add_argument("--docs", default="", help="対象の文書 (corpus_clean.jsonl の doc) をカンマ区切りで。空なら全文書")
+    ap.add_argument("--docs-exclude", default="", help="評価用の除外文書の一覧 (1 行に 1 文書)。その文書のチャンクを対象から外す")
     ap.add_argument("--idx", default="", help="対象のチャンク番号をカンマ区切りで (試験用)")
     ap.add_argument("--limit", type=int, default=0, help="対象の先頭 N チャンクだけ (試験用)")
     ap.add_argument("--templates", default="", help="型をカンマ区切りで一部だけ実行")
     ap.add_argument("--out", default="", help="出力先 (既定は data/output/domain_cpt_corpus/spa_v2.jsonl)")
-    ap.add_argument("--heldout", default="", help="評価用に取り置いたチャンクの jsonl (既定は guards.DEFAULT_HELDOUT)")
-    ap.add_argument("--include-heldout", action="store_true", help="取り置きのチャンクも対象にする")
+    ap.add_argument("--heldout", default="", help="評価用に取り置いたチャンクの jsonl (既定は環境変数 CPT_HELDOUT、無ければ guards.DEFAULT_HELDOUT)。"
+                                                  "本文が重なるチャンクを対象から外す。ファイルが無ければ止める")
+    ap.add_argument("--include-heldout", action="store_true", help="評価用のチャンクと重なるチャンクも対象にする (評価用のチャンクの一覧を読まない)")
     ap.add_argument("--src", default="", help="元のコーパス (既定は corpus_v2.jsonl、無ければ corpus_clean.jsonl)")
     ap.add_argument("--max-rejects", type=int, default=0, help="同じ件がこの回数捨てられたら、それ以上やり直さない (0 は回数を限らない)")
     ap.add_argument("--min-chars", type=int, default=0, help="本文 (見出しの行を除く) がこれより短いチャンクは対象から外す")

@@ -232,7 +232,7 @@ class AdvancedPDFProcessor:
         if use_optimizer and not OPTIMIZER_AVAILABLE:
             logger.warning(
                 "use_optimizer=True が指定されましたが preprocessing_optimizer が見つかりません。"
-                "PREPROCESSING_OPTIMIZER_PATH を設定するか、C:\\work\\RAG\\preprocessing_optimizer に配置してください。"
+                "環境変数 PREPROCESSING_OPTIMIZER_PATH に preprocessing_optimizer のフォルダのパスを設定してください。"
                 " 通常のpymupdf4llm抽出にフォールバックします。"
             )
 

@@ -18,7 +18,14 @@ SPA論文(単段プロンプト集で十分)と EntiGraph論文(グラフで知�
   - 原文のチャンクの 1 行目に文書名を付ける (--no-title-header で止められる)。
     チャンク分割で法令名が落ち、条番号がどの規格のものか分からなくなっていたため
   - SPA は第 2 版 (spa_v2.jsonl) があればそれを使う (--spa-file で指定可)
-  ※ 知識グラフ由来の文は出典チャンクの番号を持たないため、取り置きの除外ができない
+  ※ 知識グラフ由来の文は出典チャンクの番号を持たないため、取り置きの除外ができない (2026-12-23 に下記の本文の照合を足した)
+
+2026-12-23 の見直しで変更:
+  - 取り置きの判定を guards.heldout_indices から holdout.overlap に替えた (チャンクの側の割合だけでは、分割が違うと
+    評価用の本文が大きいチャンクの一部や 2 つのチャンクに入ったまま残った)。外したチャンクの書き換え (src_idx) も外す
+  - 出典の番号を持たない文章 (知識グラフ・辞書) と残った書き換えも、本文が評価用のチャンクと重なれば外す
+  - 評価用のチャンクの一覧 (--heldout。既定は環境変数 CPT_HELDOUT、無ければ guards.DEFAULT_HELDOUT) が無い・読めないときは
+    止める (従来は黙って何も外さなかった)。外さずに作るときは --include-heldout を明示する
 
 使い方:
   python scripts/build_datasets.py                 # A/B両方
@@ -29,6 +36,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -41,6 +49,7 @@ except Exception:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "augment"))
 import guards  # noqa: E402
+import holdout as H  # noqa: E402
 D = ROOT / "data" / "output" / "domain_cpt_corpus"
 OUT = ROOT / "data" / "output"
 
@@ -95,6 +104,48 @@ def load_original(path: Path, title_header: bool) -> list[dict]:
     return out
 
 
+def load_heldout(path: str = "") -> tuple[str, list[str]]:
+    """評価用のチャンクの一覧 (パス, 本文)。指定が無ければ環境変数 CPT_HELDOUT、それも無ければ guards.DEFAULT_HELDOUT。
+    無い・読めないときは止める (黙って何も外さないことを防ぐ)。"""
+    p = str(path or os.getenv("CPT_HELDOUT") or guards.DEFAULT_HELDOUT)
+    try:
+        return p, H.load_eval_texts(p)
+    except OSError as e:
+        raise SystemExit(f"評価用のチャンクの一覧 {p} を読み込めない ({e.strerror or type(e).__name__})。--heldout で一覧を指定する。"
+                         "評価用のチャンクを含めて作るときは --include-heldout を付ける。") from None
+    except ValueError as e:
+        raise SystemExit(f"評価用のチャンクの一覧 {p} を読み込めない。{e}") from None
+
+
+def overlap_ids(texts: list, ev: list[str]) -> set[int]:
+    """本文が評価用のチャンクと重なる文章の番号 (holdout.overlap の既定の判定)。"""
+    try:
+        return set(H.overlap(texts, ev)) if texts else set()
+    except ValueError as e:
+        raise SystemExit(f"評価用のチャンクと照らせない。{e}") from None
+
+
+def exclude_heldout(chunks: list[dict], ev: list[str], original: list[dict], spa: list[dict],
+                    others: dict[str, list[dict]]) -> tuple[list[dict], list[dict], dict[str, list[dict]], dict]:
+    """評価用のチャンクと本文が重なる原文のチャンクと、その書き換え (src_idx) を外す。出典の番号を持たない文章
+    (others: 知識グラフ・辞書) と、残った書き換えも、本文が重なれば外す。(原文, SPA, others, 外した数)。"""
+    held = overlap_ids(chunks, ev)
+    n = {"取り置きのチャンク": len(held), "原文": len(original), "SPA (出典)": len(spa)}
+    original = [r for r in original if r["src_idx"] not in held]
+    spa = [r for r in spa if r.get("src_idx") not in held]
+    n["原文"] -= len(original)
+    n["SPA (出典)"] -= len(spa)
+    hit = overlap_ids([r["text"] for r in spa], ev)
+    spa = [r for k, r in enumerate(spa) if k not in hit]
+    n["SPA (本文)"] = len(hit)
+    out = {}
+    for name, recs in others.items():
+        hit = overlap_ids([r["text"] for r in recs], ev)
+        out[name] = [r for k, r in enumerate(recs) if k not in hit]
+        n[name] = len(hit)
+    return original, spa, out, n
+
+
 def dedupe(recs: list[dict]) -> list[dict]:
     seen, out = set(), []
     for r in recs:
@@ -137,11 +188,13 @@ def main():
     ap.add_argument("--max-seq-len", type=int, default=2048)
     ap.add_argument("--corpus", default="", help="原文のコーパス (既定: corpus_v2.jsonl があればそれ、無ければ corpus_clean.jsonl)")
     ap.add_argument("--spa-file", default="", help="SPA の出力 (既定: spa_v2.jsonl があればそれ、無ければ spa.jsonl)")
-    ap.add_argument("--include-heldout", action="store_true", help="評価用に取り置いたチャンクも含める")
-    ap.add_argument("--heldout", default="", help="取り置きの jsonl (既定は guards.DEFAULT_HELDOUT)")
+    ap.add_argument("--include-heldout", action="store_true", help="評価用に取り置いたチャンクも含める (評価用のチャンクの一覧を読まない)")
+    ap.add_argument("--heldout", default="", help="評価用のチャンクの jsonl (既定は環境変数 CPT_HELDOUT、無ければ guards.DEFAULT_HELDOUT)。"
+                                                  "ファイルが無ければ止める")
     ap.add_argument("--no-title-header", action="store_true", help="原文の 1 行目に文書名を付けない")
     args = ap.parse_args()
     sys.path.insert(0, str(ROOT / "scripts"))
+    held_path, ev = (None, None) if args.include_heldout else load_heldout(args.heldout)   # 一覧が無ければ読み込みの前に止める
 
     print("読み込み中...")
     corpus = Path(args.corpus) if args.corpus else (
@@ -156,16 +209,15 @@ def main():
     made_from = {json.loads(l).get("corpus") for l in open(spa_path, encoding="utf-8") if l.strip()} - {None}
     if made_from and made_from != {corpus.name}:
         raise SystemExit(f"SPA の合成文 ({spa_path.name}) は {sorted(made_from)} から作られており、原文 {corpus.name} と合わない")
-    if not args.include_heldout:
-        chunks = [json.loads(l) for l in open(corpus, encoding="utf-8") if l.strip()]
-        held = guards.heldout_indices(chunks, args.heldout or None)
-        n0, n1 = len(original), len(spa)
-        original = [r for r in original if r["src_idx"] not in held]
-        spa = [r for r in spa if r.get("src_idx") not in held]
-        print(f"  取り置き {len(held)} チャンクを除外: 原文 {n0}→{len(original)} / SPA {n1}→{len(spa)}")
     g_edge = load(D / "graph_edge.jsonl")
     g_same = load(D / "graph_same_as.jsonl")
     dic = load(D / "dict_terms.jsonl", kind="dictionary") if args.with_dict else []
+    if not args.include_heldout:
+        chunks = [json.loads(l) for l in open(corpus, encoding="utf-8") if l.strip()]
+        original, spa, rest, n = exclude_heldout(chunks, ev, original, spa,
+                                                 {"知識グラフ (edge)": g_edge, "知識グラフ (same_as)": g_same, "辞書": dic})
+        g_edge, g_same, dic = rest["知識グラフ (edge)"], rest["知識グラフ (same_as)"], rest["辞書"]
+        print(f"  評価用のチャンク {Path(held_path).name} ({len(ev):,} 件) と重なる文章を除外: {n}")
 
     base = dedupe(original + spa + dic)
     both = dedupe(base + g_edge + g_same)

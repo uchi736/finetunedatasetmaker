@@ -8,7 +8,8 @@ sog_refs/SOURCE.json)。実行時に Graph Builder もデータベースも LLM 
 「5 項」と読み替える。読み替えるのは、入力の文書の目録にある文書番号の直後に限る (mark_sections)。
 文書番号の形は規則が入力から作る目録に従うので、文書の種類ごとの設定は要らない。
 
-使い方: build(C, held) が組と一覧を返し、write_graph が sog_graph.py select の入力の形で書き出す。
+使い方: build(C, held, skip_chunks=評価用のチャンクと重なるチャンクの番号) が組と一覧を返し、write_graph が
+sog_graph.py select の入力の形で書き出す。
 """
 from __future__ import annotations
 
@@ -23,6 +24,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "sog_refs"))
 import chunk_reference_rules as CR  # noqa: E402
+
+if __package__:
+    from . import holdout as H
+else:
+    import holdout as H  # noqa: E402
 
 TAG = "_ref"                    # sog_graph.py select に渡すタグ
 UNIT = " 項"
@@ -67,9 +73,15 @@ def load_corpus(path) -> list[dict]:
     return C
 
 
-def load_holdout(path) -> set[str]:
-    """評価用に取り置く文書の一覧 (1 行に 1 文書。doc の値で書く)。BOM 付きで保存されたファイルも読む。"""
-    return {l.strip() for l in open(path, encoding="utf-8-sig") if l.strip()} if path else set()
+def load_holdout(path, docs) -> set[str]:
+    """評価用に取り置く文書の一覧 (1 行に 1 文書。doc の値で書く)。パスが空なら空の集合。
+    読み方は組み立てと sog_graph.py と同じ holdout.read_doc_list に従う: BOM 付きのファイルも読み、空行と # で始まる注記の行を
+    読み飛ばし、空白に続く # から行末までを注記として除く。1 行に空白・「,」・「、」で区切って複数書いてもよい。
+    docs (コーパスの文書 ID の集合) は必須。空白や「,」を含む文書 ID の行を、区切らずに 1 文書として読むため
+    (渡さないと「AB 104」が「AB」と「104」に分かれ、その文書が除外されない)。"""
+    if docs is None:
+        raise TypeError("load_holdout には、コーパスの文書 ID (docs) を渡す。")
+    return set(H.read_doc_list(path, docs)) if path else set()
 
 
 def doc_names(C: list[dict]) -> dict[str, str]:
@@ -174,13 +186,20 @@ def unread(rows: list[dict], cat, refs: list[dict]) -> list[dict]:
     return out
 
 
-def build(C: list[dict], held: set[str] = frozenset(), mark: bool = True) -> dict:
+def build(C: list[dict], held: set[str] = frozenset(), mark: bool = True, skip_chunks=frozenset()) -> dict:
     """参照リンクを作る。取り置く文書 (held) は、参照元にも参照先にも使わない。目録には含める
     (除くと、取り置いた「AB-101-2」への参照が、番号の似た「AB-101」への参照と読まれるため)。
+    skip_chunks (コーパスの行の番号。評価用のチャンクと本文が重なるチャンク) も、取り置く文書のチャンクと同じく、参照元にも
+    参照先にも使わず、目録には含める。組 (pairs・links) は、これらのチャンクを参照元にも参照先にも持たない。これらのチャンクの
+    中の参照と読み替えは、一覧 (unresolved) にも件数の内訳 (marked・document_only・external・to_held) にも数えない。
+    これらのチャンクへの参照も、一覧と内訳に加えない (to_held にも数えない)。読み替えの件数 (marked) は読み替えたチャンクで
+    数えるので、ほかのチャンクの中の読み替えは、参照先がこれらのチャンクでも数える (取り置く文書への参照と同じ)。
+    対象のチャンク (idx)・文書の数 (docs)・組の通るチャンクの数 (covered) からも除く。既定 (空) では従来と同じ結果になる。
 
     pairs       1 ホップの組 [{a, b, quote}]。向きだけが違う組は 1 つにまとめる
     unresolved  別の文書への参照のうち、チャンクに結べなかったもの [{source, quote, target, locator, reason}]
     """
+    skip = frozenset(skip_chunks)
     rows = to_rows(C, list(range(len(C))))
     # 規則は fileName 単位で索引を作る。別文書が同じ索引に入る前に衝突を検出する。
     names = {}
@@ -189,8 +208,8 @@ def build(C: list[dict], held: set[str] = frozenset(), mark: bool = True) -> dic
         other = names.setdefault(r["fileName"], doc)
         if other != doc:
             raise ValueError(f"文書「{other}」と「{doc}」の表記を変換すると同名になる。文書番号または題名を区別できるようにする")
-    # 除外は常に元の行の doc で判定する。目録には除外文書も残す。
-    allowed = {i for i, c in enumerate(C) if c["doc"] not in held}
+    # 除外は常に元の行の doc (と行の番号) で判定する。目録には除外文書と除外するチャンクも残す。
+    allowed = {i for i, c in enumerate(C) if c["doc"] not in held and i not in skip}
     cat, used, marked = CR.Catalogue(rows), [r for r in rows if int(r["id"]) in allowed], 0
     given = rows
     if mark:

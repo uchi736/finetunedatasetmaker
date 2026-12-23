@@ -90,27 +90,24 @@ def chunk_block(C: list[dict], idx: int, sample: int, keys: list[str], out_file:
 
 
 def cmd_make(a):
-    C = [json.loads(l) for l in open(a.src, encoding="utf-8") if l.strip()]
+    C = R.load_chunks(a.src)
     run = Path(a.run)
-    (run / "jobs").mkdir(parents=True, exist_ok=True)
     if a.idx_from_keys:
         raw = json.load(open(a.idx_from_keys, encoding="utf-8"))
         keys = [v["key"] for v in raw.values()] if isinstance(raw, dict) else raw
         idxs = sorted({int(k.split("|")[0]) for k in keys})
+        if a.docs_exclude:                       # 抜き取りの鍵でも、評価用の除外文書のチャンクは仕事にしない
+            held = R.excluded_docs(C, a.docs_exclude)
+            n0 = len(idxs)
+            idxs = [i for i in idxs if C[i].get("doc") not in held]
+            print(f"評価用の除外文書のチャンクを外した: {n0 - len(idxs):,} チャンク")
     else:
-        docs = ""
-        if a.docs_exclude:
-            held = set(open(a.docs_exclude, encoding="utf-8").read().split())
-            seen = []
-            for c in C:
-                d = c.get("doc")
-                if d and d not in held and d not in seen:
-                    seen.append(d)
-            docs = ",".join(seen)
-        ns = argparse.Namespace(include_heldout=True, heldout=None, docs=docs, idx="", min_chars=a.min_chars,
-                                include_tables=a.include_tables, limit=a.limit)
+        # 除外は select_chunks で文書ごとに直接行う (除外後の文書の一覧を渡すと、一覧が空のとき全文書が対象になった)
+        ns = argparse.Namespace(include_heldout=True, heldout=None, docs="", docs_exclude=a.docs_exclude, idx="",
+                                min_chars=a.min_chars, include_tables=a.include_tables, limit=a.limit)
         idxs, skipped = R.select_chunks(C, ns)
         print(f"対象 {len(idxs):,} チャンク (外した数 {skipped})")
+    (run / "jobs").mkdir(parents=True, exist_ok=True)
     done = {r["key"] for r in read_jsonl(run / "spa_agent.jsonl")}
     todo = []
     for i in idxs:
@@ -201,7 +198,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("make")
     m.add_argument("--run", required=True); m.add_argument("--src", required=True)
-    m.add_argument("--idx-from-keys", default=""); m.add_argument("--docs-exclude", default="")
+    m.add_argument("--idx-from-keys", default="")
+    m.add_argument("--docs-exclude", default="", help="評価用の除外文書の一覧 (1 行に 1 文書)。その文書のチャンクは仕事にしない")
     m.add_argument("--include-tables", action="store_true"); m.add_argument("--min-chars", type=int, default=0)
     m.add_argument("--limit", type=int, default=0); m.add_argument("--sample", type=int, default=0)
     m.add_argument("--per-job", type=int, default=10)
