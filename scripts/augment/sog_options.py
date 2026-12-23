@@ -21,5 +21,5 @@ def validate_extra_body(extra: object) -> dict:
         raise ValueError("追加のリクエスト設定には、JSON のオブジェクトを指定する。")
     bad = sorted(set(extra) - set(ALLOWED))
     if bad:
-        raise ValueError(f"追加のリクエスト設定に、指定できない項目 {', '.join(bad)} がある。指定できる項目は {', '.join(ALLOWED)} である。")
+        raise ValueError(f"追加のリクエスト設定に、指定できない項目 {'、'.join(bad)} がある。指定できる項目は {'、'.join(ALLOWED)} である。")
     return extra
