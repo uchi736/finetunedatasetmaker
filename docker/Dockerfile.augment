@@ -1,17 +1,20 @@
-# CPT データの拡張(辞書・ナレッジグラフ・SPA)と用語辞書づくり(build_term_dict.py)を動かすコンテナ(2026-11-08)。
-# GPU は使わない(LLM は vLLM へ HTTP)。用語抽出の部品 advancedrag_llm の最小依存(requirements-core.txt)も入れる。
-#   docker build -f docker/Dockerfile.augment --build-context rag=../../rag/advancedrag_llm -t cpt-pipeline-augment:dev docker/
-#   (build はリポジトリの直下で実行する。rag はリポジトリの 2 つ上の rag/advancedrag_llm)
+# CPT データの拡張(辞書・ナレッジグラフ・SPA)と用語辞書づくり(build_term_dict.py)、SoG の処理(sog_pipeline.py)を動かすコンテナ(2026-11-08)。
+# 学習コンソール(llm-trainer)の SoG の画面も、このイメージ(cpt-pipeline-augment:dev)で sog_pipeline.py を起動する。
+# GPU は使わない(LLM は vLLM へ HTTP)。
+# Python パッケージの版は requirements-augment.lock に固定した(2026-12-23。作り方と既知の不整合は lock の先頭)。
+# リポジトリの外のファイルは使わない(以前は用語抽出の部品 advancedrag_llm の requirements-core.txt を別の置き場から読んでいた。
+# その版も lock に含まれる)。
+#   docker build -f docker/Dockerfile.augment -t cpt-pipeline-augment:dev docker/
+#   (build はリポジトリの直下で実行する)
 #   実行: --network host、リポジトリの 2 つ上の置き場 (AI_STACK) を同じパスでマウント(RAG_ROOT と .env の読み込みのため)
-FROM python:3.11-slim
+# ベースは 2026-11-09 に作ったときと同じ Python 3.11.18・Debian trixie に固定する(当時のベースのダイジェストは記録が無い)。
+# apt のパッケージは版を固定していない。
+FROM python:3.11.18-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential libpq-dev && rm -rf /var/lib/apt/lists/*
 # torch は CPU 版(datasetmaker が読み込むだけで、拡張では計算に使わない)
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
-COPY --from=rag requirements-core.txt /tmp/rag-requirements-core.txt
-# sudachipy 0.6.8 には arm64 の配布物が無く Rust でのビルドが要る → arm64 の配布物がある最初の版 0.6.11 に上げる(2026-11-09)
-RUN sed -i "s/^sudachipy==0.6.8/sudachipy==0.6.11/" /tmp/rag-requirements-core.txt && pip install --no-cache-dir -r /tmp/rag-requirements-core.txt
-RUN pip install --no-cache-dir "PyMuPDF>=1.24.0" "pymupdf4llm>=0.0.10" "python-dotenv>=1.0.0" "tqdm>=4.66.0" "pandas>=2.0.0" \
-    "datasketch>=1.6.0" "transformers>=4.36.0,<5" "nltk>=3.8.0" "Pillow>=10.0.0" "pydantic-ai>=0.0.14" "openai>=1.0.0" \
-    "datasets>=2.14.0" "networkx>=3.0" "langchain-openai>=0.1.0" "langchain-text-splitters>=0.0.1"
+RUN pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+# 固定した版をそのまま入れる。依存は解決させない(lock の版の組には pip check の不整合があり、解決させると入らない)
+COPY requirements-augment.lock /tmp/requirements-augment.lock
+RUN pip install --no-cache-dir --no-deps -r /tmp/requirements-augment.lock && rm /tmp/requirements-augment.lock
 WORKDIR /work
 ENV PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false

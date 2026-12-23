@@ -22,9 +22,10 @@ extracted_images/
 # 旧版の控え
 scripts/_v1_*/
 
-# 個人の環境の設定
+# 個人の環境の設定 (Claude Code の個人用の許可設定 settings.local.json も、リポジトリでは管理しない)
 .mcp.json
 .claude/scheduled_tasks.lock
+.claude/settings.local.json
 
 # IDE
 .vscode/

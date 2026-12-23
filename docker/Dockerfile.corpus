@@ -1,7 +1,8 @@
 # 学習コーパスの組み立て (scripts/corpus/) を動かすコンテナ (2026-11-21)。GPU は使わない。
 # 既存の cpt-pipeline-augment:dev は pyarrow と NumPy のバージョンが合わず datasets を読み込めないため、別に作る。
 #   docker build -f docker/Dockerfile.corpus -t cpt-pipeline-corpus:dev docker/
-#   実行: -v "$AI_STACK:$AI_STACK" -w <リポジトリ> --memory=12g  (AI_STACK はリポジトリの 2 つ上の置き場)
+#   実行: --memory=4g --memory-swap=4g --network none --user "$(id -u):$(id -g)" -v "$AI_STACK:$AI_STACK" -w <リポジトリ>
+#         (AI_STACK はリポジトリの 2 つ上の置き場。fetch_replay.py はデータを取得するため --network none を付けない)
 FROM python:3.11-slim
 RUN pip install --no-cache-dir "pyyaml>=6" "tokenizers>=0.22" "datasets>=3.0" "numpy>=2.0" "huggingface_hub"
 WORKDIR /work

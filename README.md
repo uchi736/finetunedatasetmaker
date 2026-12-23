@@ -104,7 +104,7 @@ AZURE_DI_ENDPOINT=https://your-di-endpoint.cognitiveservices.azure.com
 AZURE_DI_API_KEY=your-di-api-key
 
 # オプション: preprocessing_optimizer（--use-optimizer 使用時）
-PREPROCESSING_OPTIMIZER_PATH=C:\work\RAG\preprocessing_optimizer
+PREPROCESSING_OPTIMIZER_PATH=/path/to/preprocessing_optimizer
 ```
 
 ### 依存パッケージ
@@ -200,6 +200,16 @@ streamlit run tools/jsonl_viewer.py
 # パイプライン実行UI
 streamlit run tools/pipeline_app.py
 ```
+
+### 5. SoG の処理用イメージ（学習コンソールから使用）
+
+学習コンソール（llm-trainer）の SoG の画面は、処理用イメージ `cpt-pipeline-augment:dev` のコンテナで `scripts/augment/sog_pipeline.py` を実行します。学習コンソールはこのイメージをビルドしません。イメージがない場合や依存パッケージの版を変更した場合は、リポジトリの直下で次のコマンドを実行してビルドします（Dockerfile は `docker/Dockerfile.augment`、ビルドコンテキストは `docker/`）。
+
+```bash
+docker build -f docker/Dockerfile.augment -t cpt-pipeline-augment:dev docker/
+```
+
+Python の依存パッケージの版は `docker/requirements-augment.lock` で固定しています（取得方法と既知の不整合はファイルの先頭に記載）。版を変更する場合は、このファイルを更新してからビルドします。
 
 ## データフォーマット
 
