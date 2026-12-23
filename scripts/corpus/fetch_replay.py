@@ -12,7 +12,8 @@ build_training_corpus.py のリプレイの層の入力にする (組み立て�
   HF_TOKEN=... python3 scripts/corpus/fetch_replay.py peek  --config configs/corpus/replay_nemotron.yaml
   HF_TOKEN=... python3 scripts/corpus/fetch_replay.py fetch --config configs/corpus/replay_nemotron.yaml
 
-datasets が要る (cpt-pipeline-augment:dev に入っている)。利用条件への同意が要るデータは、同意済みのアカウントの
+datasets が要る (cpt-pipeline-corpus:dev に入っている。cpt-pipeline-augment:dev の datasets は NumPy の版が合わず
+読み込めない)。利用条件への同意が要るデータは、同意済みのアカウントの
 トークンを環境変数 HF_TOKEN で渡す。トークンは表示しない・保存しない。
 """
 from __future__ import annotations

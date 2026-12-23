@@ -5,15 +5,27 @@ total_tokens: 200000000
 seed: 42
 min_chars: 60
 tokenizer:
-  # tokenizers が入った環境 (cpt-pipeline-augment:dev) ではこのファイルで正確に数える。無ければ「字数 × ratio」で見積もる
+  # tokenizers が入った環境 (cpt-pipeline-corpus:dev) ではこのファイルで正確に数える。無ければ「字数 × ratio」で見積もる
   file: ../../shared/models/hub/models--google--gemma-4-12B-it/snapshots/12ace6d648d72bd41519e140f1185f34d38c7e3d/tokenizer.json   # リポジトリの直下から実行する前提の相対パス
   ratio: 0.57            # Gemma 4 12B のトークナイザで本コーパスを実測した比 (2026-11-21)
 pack:
   enabled: true
   max_seq_len: 2048
   separator: "\n\n"
-# 評価用に取り置く文書 (1 行 1 文書名)。その原文と、そこから作った拡張は学習データに入れない
+  # keep_blank_lines: true   # 系列長を超えて分けた文章に、段落の間の空行を残す (既定は false で、空行を入れない従来の出力)
+# 評価用に取り置く文書 (1 行に 1 文書 ID。書き方は scripts/augment/holdout.py の read_doc_list)。その原文と、そこから作った拡張は
+# 学習データに入れない。ID が 1 つもコーパスに無いと build は止まる (一部だけ無いときは警告して manifest.json に残す)
 exclude_docs_files: [data/dummy_main_v3/holdout_docs.txt]   # ダミー文書 341 本のうち 17 本 (分類ごとに約 5%、乱数の種 42)
+# 学習側の検証データ (llm-trainer の CPT の設定の data.eval_path) のチャンク。本文が重なる文章と、重なる原文から作った拡張は
+# 入れない (判定は scripts/augment/holdout.py の overlap。隣接の層の corpus_v5_clean.jsonl に、このチャンクの本文が入っている)。
+# リポジトリの直下からの相対パス。llm-trainer が隣に無い環境では、plan は警告して除外せずに計算し、build は止まる
+exclude_chunks_files: [../llm-trainer/data/CPT/boiler_eval.jsonl]
+# 2026-12-23 の plan では、評価用のチャンク 42 件の全部が隣接の原文 199 本 (隣接の原文の字数の約 2.6%) と重なる。うち 129 本は
+# 「続けて同じ 50 字以上」による (法令の定型の言い回しでも当たる)。緩めるときは exclude_chunks_min_span: 80 (133 本) か null (88 本)
+# 評価の設問 (jsonl の question)。問いの行 (「問:」「Q:」) が設問と似た文章を外す (文字 3-gram の Jaccard が閾値以上)。
+# 設問を確定したら書く。設問の根拠と同じ組の SoG であることだけでは外さない
+# exclude_eval_questions_files: [data/eval/<設問の一覧>.jsonl]
+# exclude_eval_questions_threshold: 0.6
 
 layers:
   main:
@@ -26,7 +38,19 @@ layers:
       # SoG (arXiv 2505.00979) の拡張。scripts/augment/sog_graph.py → sog_agent_jobs.py → sog_agent.workflow.js で作る (2026-12-18)。
       # 量産の回ごとに aug/sog/w<番号>/ に出す。試作 (aug/sog/pilot) は入れない。複数の文書から作るので docs の欄で取り置きを判定する
       - {path: data/dummy_main_v3/aug/sog/w*/sog_agent.jsonl, kind: sog}
-    kind_share: {spa: 0.9, sog: 0.1}            # 拡張の中での種類ごとの割合
+      # 学習コンソールの SoG の出力 (llm-trainer の data/CPT/<名前>.jsonl) を入れるときは、出力ごとに 1 行ずつ明示して書く
+      # (ワイルドカードにしない)。入れるのは全件の出力だけ (同じ名前の .sog.json の result.complete が true)。試作だけの出力
+      # (complete: false) は入れない (入れると build が警告する)。行の kind は sog_cot で、kind_share の sog に数える。
+      # 同じ組 (元のチャンク src_idxs と文書が同じ) の SoG が複数の出力にあれば、1 つの出力の分だけを使う (全件の出力、作成の新しい
+      # 出力、後に書いた出力の順に選ぶ。1 つの出力の中の同じ組は全部使う)。コーパスの版 (.sog.json の input.sha256) が異なる出力は
+      # 別の組とみなし、両方を使って警告する。書き方の例:
+      # - {path: ../llm-trainer/data/CPT/<名前>.jsonl, kind: sog}
+    # 拡張の中での種類ごとの割合。種類ごとの割当てで打ち切り、足りない種類の分をほかの種類では埋めない (kind_share_fill: true で埋める)。
+    # 量の見込み (2026-12-23 に plan で確認): 主の層の目標は約 8,098 万トークンで、拡張の割当ては spa 約 7,215 万・sog 約 802 万。
+    # 今ある SPA は約 3,697 万。学習コンソールの SoG (1 ホップ、1 組 1 本) を全件 (1,179 組、1 本 平均約 1,500 トークン) 作っても
+    # 約 177 万で、sog の割当ての約 22% (足りない約 625 万は主の層の目標の約 7.7%)。今の入力では主の層は目標の約 53% が足りず、
+    # build は止まる (--allow-short で続行)。割合は最初の全件生成の後に決める (今は変えない)
+    kind_share: {spa: 0.9, sog: 0.1}
   replay:
     role: リプレイ (一般のデータ)
     budget: {share: 0.10}

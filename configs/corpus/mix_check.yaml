@@ -6,15 +6,19 @@ total_tokens: 200000000
 seed: 42
 min_chars: 60
 tokenizer:
-  # tokenizers が入った環境 (cpt-pipeline-augment:dev) ではこのファイルで正確に数える。無ければ「字数 × ratio」で見積もる
+  # tokenizers が入った環境 (cpt-pipeline-corpus:dev) ではこのファイルで正確に数える。無ければ「字数 × ratio」で見積もる
   file: ../../shared/models/hub/models--google--gemma-4-12B-it/snapshots/12ace6d648d72bd41519e140f1185f34d38c7e3d/tokenizer.json   # リポジトリの直下から実行する前提の相対パス
   ratio: 0.57            # Gemma 4 12B のトークナイザで本コーパスを実測した比 (2026-11-21)
 pack:
   enabled: true
   max_seq_len: 2048
   separator: "\n\n"
-# 評価用に取り置く文書 (1 行 1 文書名)。その原文と、そこから作った拡張は学習データに入れない
+# 評価用に取り置く文書 (1 行に 1 文書 ID。書き方は scripts/augment/holdout.py の read_doc_list)。その原文と、そこから作った拡張は
+# 学習データに入れない。ID が 1 つもコーパスに無いと build は止まる (一部だけ無いときは警告して manifest.json に残す)
 exclude_docs_files: [data/dummy_main_v3/holdout_docs.txt]   # ダミー文書 341 本のうち 17 本 (分類ごとに約 5%、乱数の種 42)
+# 学習側の検証データ (llm-trainer の CPT の設定の data.eval_path) のチャンク。本文が重なる文章と、重なる原文から作った拡張は
+# 入れない (mix_200m.yaml と同じ。リポジトリの直下からの相対パス)
+exclude_chunks_files: [../llm-trainer/data/CPT/boiler_eval.jsonl]
 
 layers:
   main:
